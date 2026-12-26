@@ -1,0 +1,45 @@
+/go-desktop
+/go-desktop.exe
+/*.png
+*.wasm
+/dist/
+/release/
+/coverage*
+/go-desktop-check
+/go-desktop-check.exe
+**/target/
+**/node_modules/
+*.prof
+*.test
+*.test.exe
+**/go-desktop-report-*/
+**/go-desktop-report-*.zip
+**/go-desktop-gpu-report-*/
+
+# Local example RDP identity and binaries (never commit private keys).
+/go-desktop-rdp
+/go-desktop-rdp.exe
+**/rdp-cert.pem
+**/rdp-key.pem
+
+# Local builds and generated logs.
+/cmd/go-desktop/go-desktop
+/cmd/go-desktop/go-desktop.exe
+/cmd/go-desktop/cli/webassets/
+*.log
+*.log.old
+*.log.[0-9]*
+
+# Raw local benchmark measurements and captures.
+/benchmarks/**/*.csv
+/benchmarks/**/*.jsonl
+/benchmarks/**/*.json
+/benchmarks/**/*.resources
+/benchmarks/**/*.sha256
+/benchmarks/**/*.txt
+/benchmarks/**/*.err
+/benchmarks/**/*.time
+/benchmarks/**/*.png
+/benchmarks/**/rss.json
+/benchmarks/p10/freshness/status
+.DS_Store

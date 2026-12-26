@@ -1,0 +1,5 @@
+go-desktop command, Copyright (c) 2026 VaalaCat.
+The original command code is MIT licensed. Linked optional SDK modules
+have their own retained upstream licenses and notices, including RDP,
+platform and codec adapters. Review those module notices before distributing
+compiled binaries.

@@ -1,0 +1,757 @@
+// Copyright 2026 The casbin Authors. All Rights Reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package rdp is a pure-Go RDP client, a fork of casvisor/gordp.
+//
+// Only the keyboard and mouse methods are safe to call while another goroutine runs PumpFrame or PumpUpdates.
+package rdp
+
+import (
+	"bytes"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"image"
+	"net"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gen2brain/rdp/bitmap"
+	"github.com/gen2brain/rdp/mcs"
+	"github.com/gen2brain/rdp/nla"
+	"github.com/gen2brain/rdp/pdu"
+	"github.com/gen2brain/rdp/rdpdr"
+	"github.com/gen2brain/rdp/sec"
+	"github.com/gen2brain/rdp/tpkt"
+	"github.com/gen2brain/rdp/x224"
+)
+
+// Option configures a Client.
+type Option func(*Client)
+
+// WithTimeout sets the dial and handshake timeout.
+func WithTimeout(d time.Duration) Option {
+	return func(c *Client) { c.timeout = d }
+}
+
+// WithServerCertFingerprint pins the server's certificate. When set, the TLS
+// handshake requires the server certificate to match this SHA-256 fingerprint.
+// When empty, the certificate is accepted without verification (RDP hosts
+// almost always use self-signed certificates); pin per asset in production.
+func WithServerCertFingerprint(sha256hex string) Option {
+	return func(c *Client) { c.certFingerprint = sha256hex }
+}
+
+// WithServerCertCheck lets check refuse the server by its fingerprint: of the certificate, or of the key under Standard Security.
+func WithServerCertCheck(check func(sha256hex string) error) Option {
+	return func(c *Client) { c.certCheck = check }
+}
+
+// WithClientName sets the computer name the server sees, instead of the host name.
+func WithClientName(name string) Option {
+	return func(c *Client) { c.name = clientName(name) }
+}
+
+// WithPasswordPrompt asks prompt for a missing password once the server passed the certificate check.
+func WithPasswordPrompt(prompt func() (string, error)) Option {
+	return func(c *Client) { c.passwordPrompt = prompt }
+}
+
+// WithStandardRDPSecurity lets the client fall back to Standard RDP Security
+// (MS-RDPBCGR 5.3) when the server's security layer is set to RDP and it
+// refuses TLS. The traffic is then encrypted with RC4 and the server is only
+// authenticated by the fingerprint of its RSA key, so it is off by default;
+// with a pinned fingerprint a server that used TLS before cannot be
+// downgraded, because the key's fingerprint differs from the certificate's.
+func WithStandardRDPSecurity() Option {
+	return func(c *Client) { c.standardSecurity = true }
+}
+
+// WithDialer opens the connection to the host with dial instead of a direct
+// TCP connection, e.g. through an SSH jump host.
+func WithDialer(dial func(network, addr string) (net.Conn, error)) Option {
+	return func(c *Client) { c.dial = dial }
+}
+
+// Client is a connection to one RDP host.
+type Client struct {
+	rail               *railClientState
+	requireNLA         bool
+	AllowFileClipboard bool // host explicitly enables file metadata and bounded range exchange
+
+	addr            string
+	creds           nla.Credentials
+	timeout         time.Duration
+	certFingerprint string
+	certCheck       func(sha256hex string) error
+	passwordPrompt  func() (string, error)
+	passwordAsked   bool
+	name            string
+	raw             net.Conn
+	dial            func(network, addr string) (net.Conn, error)
+
+	standardSecurity bool
+	// fingerprint is the SHA-256 of the server's TLS certificate, or of its
+	// RSA key under Standard RDP Security.
+	fingerprint string
+
+	width   uint16
+	height  uint16
+	scale   uint32
+	active  bool
+	shareID uint32
+
+	conn    net.Conn
+	tpkt    *tpkt.Layer
+	x224    *x224.Layer
+	mcs     *mcs.Layer
+	vc      *vcState
+	fpReasm pdu.FastPathReassembler
+	fb      *image.RGBA
+	lastBpp int
+
+	gfx                *gfxState
+	channelErr         error
+	digitizerMax       uint16
+	digitizerVersion   uint32
+	digitizerSuspended bool
+	digitizerEpoch     uint64
+
+	recv      chan received
+	done      chan struct{}
+	closeOnce sync.Once
+	pointers  map[int]*Pointer
+
+	// OnBitmap, if set, is called with the decoded rectangles of each bitmap
+	// update after they are composited, for streaming changed regions to a
+	// viewer.
+	OnBitmap func(rects []bitmap.Rect)
+	// OnFastPath, if set, is called with the code and raw data of every
+	// reassembled fast-path update, for session recording.
+	OnFastPath func(code byte, data []byte)
+	// OnClipboard, if set, is called with text copied to the remote host's
+	// clipboard, for syncing it to the local or browser clipboard.
+	OnClipboard func(text string)
+	// OnClipboardData, if set, is called with what was copied on the remote
+	// host: text, an image, or a list of files whose contents are read with
+	// ReadClipboardFile. It replaces OnClipboard.
+	OnClipboardData func(data *Clipboard)
+	// OnClipboardFormats, if set, is called with the formats the remote host copied.
+	OnClipboardFormats func(formats ClipboardFormats)
+	// OnClipboardOffered, if set, is called when the remote host has taken the
+	// clipboard offered with SetClipboardData, so pasting there gets it.
+	OnClipboardOffered func()
+	// OnGFXPDU, if set, is called with every decompressed graphics pipeline
+	// PDU (header included) before it is handled, for session recording.
+	OnGFXPDU func(pdu []byte)
+	// OnAudio receives the remote sound; set it before Connect, or the server is told the client plays none.
+	OnAudio func(a Audio)
+	// OnPointer, if set, is called when the remote session changes the mouse
+	// cursor shape.
+	OnPointer func(p *Pointer)
+	// OnDriveEvent, if set, is called for every auditable file operation the
+	// remote session performs on a redirected drive.
+	OnDriveEvent func(drive string, ev rdpdr.Event)
+	// OnLogon, if set, is called once when the server reports that the user has logged on.
+	OnLogon func()
+
+	loggedOn     bool
+	driveConfigs []Drive
+	drives       []*rdpdr.Drive
+}
+
+// WithDesktopSize sets the desktop resolution requested from the server.
+func WithDesktopSize(width, height uint16) Option {
+	return func(c *Client) {
+		c.width = width
+		c.height = height
+	}
+}
+
+// WithScaleFactor asks the server to scale the desktop by percent (100 to 500),
+// the way the Windows client follows the local display scaling. A viewer on a
+// high-DPI screen requests its physical pixel size and its scale factor, so the
+// remote desktop is sharp and its text is the usual size.
+func WithScaleFactor(percent int) Option {
+	return func(c *Client) {
+		if percent >= 100 && percent <= 500 {
+			c.scale = uint32(percent)
+		}
+	}
+}
+
+func WithRequireNLA() Option { return func(c *Client) { c.requireNLA = true } }
+
+// WithSPNEGO carries the NLA/CredSSP authentication inside SPNEGO/Negotiate
+// tokens, the way the Windows client does, instead of raw NTLM. Use it for
+// servers that require the Negotiate security package; the default raw-NTLM path
+// works against standard Windows hosts.
+func WithSPNEGO() Option {
+	return func(c *Client) {
+		c.creds.UseSPNEGO = true
+	}
+}
+
+// NewClient creates a client for addr ("host:port"). Domain may be empty.
+func NewClient(addr, domain, username, password string, opts ...Option) *Client {
+	c := &Client{
+		addr:    addr,
+		creds:   nla.Credentials{Domain: domain, Username: username, Password: password},
+		timeout: 15 * time.Second,
+		name:    hostName(),
+	}
+	for _, opt := range opts {
+		opt(c)
+	}
+	return c
+}
+
+// Connect runs the handshake: TCP, the X.224 negotiation, then either TLS and
+// the CredSSP exchange that authenticates and delegates the password, or
+// Standard RDP Security when the server only allows that and the client
+// permits it. MCS, the login, licensing and the capability exchange follow.
+func (c *Client) Connect() error {
+	if err := c.initDrives(); err != nil {
+		return fmt.Errorf("rdp: drive: %w", err)
+	}
+	tcp, err := c.dialServer()
+	if err != nil {
+		return err
+	}
+
+	// Offer CredSSP (and plain TLS as a fallback the server may downgrade to).
+	err = c.x224.Connect(x224.ProtocolHybrid | x224.ProtocolSSL)
+	if errors.Is(err, x224.ErrStandardRDPSecurity) && c.standardSecurity {
+		// The server answered with a failure and closes the connection, so
+		// ask again for Standard RDP Security on a new one.
+		_ = tcp.Close()
+		if tcp, err = c.dialServer(); err != nil {
+			return err
+		}
+		err = c.x224.Connect(x224.ProtocolRDP)
+	}
+	if err != nil {
+		_ = tcp.Close()
+		return err
+	}
+
+	if c.requireNLA && c.x224.SelectedProtocol&x224.ProtocolHybrid == 0 {
+		_ = tcp.Close()
+		return fmt.Errorf("rdp: NLA required; server did not negotiate CredSSP")
+	}
+	standard := c.x224.SelectedProtocol&(x224.ProtocolSSL|x224.ProtocolHybrid|x224.ProtocolHybridEx) == 0
+	if standard {
+		if !c.standardSecurity {
+			_ = tcp.Close()
+			return x224.ErrStandardRDPSecurity
+		}
+		c.conn = tcp
+	} else {
+		tlsConn := tls.Client(tcp, &tls.Config{
+			InsecureSkipVerify: true, // RDP hosts use self-signed certs; pinning is checked below.
+			MinVersion:         tls.VersionTLS12,
+			// Windows 11 aborts CredSSP over TLS 1.3 with an internal_error alert.
+			MaxVersion: tls.VersionTLS12,
+		})
+		if err := tlsConn.Handshake(); err != nil {
+			_ = tcp.Close()
+			return fmt.Errorf("rdp: tls handshake: %w", err)
+		}
+		if err := c.verifyCert(tlsConn); err != nil {
+			_ = tlsConn.Close()
+			return err
+		}
+		c.conn = tlsConn
+		c.tpkt.SetConn(tlsConn)
+
+		if c.x224.SelectedProtocol&x224.ProtocolHybrid != 0 {
+			if err := c.askPassword(); err != nil {
+				_ = tlsConn.Close()
+				return err
+			}
+			if err := nla.Authenticate(tlsConn, c.creds); err != nil {
+				_ = tlsConn.Close()
+				return err
+			}
+		}
+	}
+
+	// MCS: GCC conference create, erect domain, attach user, join channels.
+	c.vc = &vcState{requested: requestedChannels()}
+	if c.rail != nil {
+		c.vc.requested = c.railChannels()
+	}
+	c.mcs = mcs.New(c.x224)
+	cfg := mcs.ClientConfig{
+		DesktopWidth:     c.width,
+		DesktopHeight:    c.height,
+		ScaleFactor:      c.scale,
+		GFX:              c.gfx != nil,
+		SelectedProtocol: c.x224.SelectedProtocol,
+		Channels:         c.vc.requested,
+		Name:             c.name,
+	}
+	if standard {
+		cfg.EncryptionMethods = sec.ClientMethods
+	}
+	if err := c.mcs.Connect(cfg); err != nil {
+		_ = c.conn.Close()
+		return err
+	}
+	c.initChannels()
+	if c.rail != nil && c.vc.byName[channelRail] == nil {
+		return errors.New("rdp: RAIL channel not joined")
+	}
+
+	if standard {
+		if err := c.exchangeKeys(); err != nil {
+			_ = c.conn.Close()
+			return err
+		}
+	}
+
+	if err := c.askPassword(); err != nil {
+		_ = c.conn.Close()
+		return err
+	}
+
+	// Client Info PDU (login) on the I/O channel, then the licensing exchange.
+	info := pdu.BuildClientInfoBody(pdu.LoginInfo{
+		Domain:   c.creds.Domain,
+		Username: c.creds.Username,
+		Password: c.creds.Password,
+	})
+	if c.rail != nil {
+		c.railClientInfo(info)
+	}
+	if err := c.mcs.SendSec(c.mcs.Server.IOChannelID, sec.FlagInfoPkt, true, info); err != nil {
+		_ = c.conn.Close()
+		return fmt.Errorf("rdp: send client info: %w", err)
+	}
+	if err := c.licensing(); err != nil {
+		_ = c.conn.Close()
+		return err
+	}
+
+	// Capability exchange (demand/confirm active) and finalization.
+	if err := c.activate(); err != nil {
+		_ = c.conn.Close()
+		return err
+	}
+
+	// Clear the handshake deadline; from here on PDUs are read in the
+	// background and the pump waits on them.
+	_ = c.conn.SetDeadline(time.Time{})
+	c.startReader()
+	return nil
+}
+
+// sendIO sends a share PDU on the I/O channel.
+func (c *Client) sendIO(sharePDU []byte) error {
+	return c.mcs.Send(c.mcs.Server.IOChannelID, sharePDU)
+}
+
+// activate runs the capability exchange and connection finalization: it waits
+// for the server Demand Active, sends Confirm Active and the synchronize /
+// control / font-list sequence, and waits for the server Font Map that marks
+// the session active.
+func (c *Client) activate() error {
+	shareID, err := c.waitDemandActive()
+	if err != nil {
+		return err
+	}
+	c.shareID = shareID
+
+	width, height := c.width, c.height
+	if width == 0 {
+		width = 1024
+	}
+	if height == 0 {
+		height = 768
+	}
+	user := c.mcs.UserID
+
+	confirm := pdu.BuildConfirmActive(user, shareID, width, height)
+	if c.rail != nil {
+		confirm = c.railConfirmActive(confirm)
+	}
+	if err := c.sendIO(confirm); err != nil {
+		return fmt.Errorf("rdp: send confirm active: %w", err)
+	}
+	for _, p := range [][]byte{
+		pdu.BuildSynchronize(user, shareID, c.mcs.Server.IOChannelID),
+		pdu.BuildControlCooperate(user, shareID),
+		pdu.BuildControlRequest(user, shareID),
+		pdu.BuildFontList(user, shareID),
+	} {
+		if err := c.sendIO(p); err != nil {
+			return fmt.Errorf("rdp: send finalization pdu: %w", err)
+		}
+	}
+
+	return c.waitFontMap()
+}
+
+// reactivate re-runs the capability exchange after the server re-sends Demand
+// Active, which it does to apply a desktop resize. It adopts the server-advertised size,
+// reallocates the framebuffer, and sends Confirm Active and the finalization
+// PDUs; the server then repaints at the new size.
+func (c *Client) reactivate(body []byte) error {
+	if c.rail != nil {
+		return errors.New("rdp: RemoteApp reactivation unsupported; reconnect")
+	}
+	da, err := pdu.ParseDemandActive(body)
+	if err != nil {
+		return err
+	}
+	c.shareID = da.ShareID
+	if err := c.applyDemandActiveCapabilities(body); err != nil {
+		return err
+	}
+	c.initFramebuffer()
+
+	width, height := c.width, c.height
+	if width == 0 {
+		width = 1024
+	}
+	if height == 0 {
+		height = 768
+	}
+	user := c.mcs.UserID
+	if err := c.sendIO(pdu.BuildConfirmActive(user, c.shareID, width, height)); err != nil {
+		return fmt.Errorf("rdp: reactivate confirm active: %w", err)
+	}
+	for _, p := range [][]byte{
+		pdu.BuildSynchronize(user, c.shareID, c.mcs.Server.IOChannelID),
+		pdu.BuildControlCooperate(user, c.shareID),
+		pdu.BuildControlRequest(user, c.shareID),
+		pdu.BuildFontList(user, c.shareID),
+	} {
+		if err := c.sendIO(p); err != nil {
+			return fmt.Errorf("rdp: reactivate finalization pdu: %w", err)
+		}
+	}
+	return nil
+}
+
+func (c *Client) waitDemandActive() (uint32, error) {
+	for i := 0; i < 16; i++ {
+		msg, err := c.receiveIO()
+		if err != nil {
+			return 0, fmt.Errorf("rdp: read demand active: %w", err)
+		}
+		if msg.FastPath {
+			continue
+		}
+		sc, err := pdu.ReadShareControl(msg.Payload)
+		if err != nil {
+			return 0, err
+		}
+		switch sc.PduType {
+		case pdu.PdutypeDemandActive:
+			da, err := pdu.ParseDemandActive(sc.Body)
+			if err != nil {
+				return 0, err
+			}
+			if err := c.applyDemandActiveCapabilities(sc.Body); err != nil {
+				return 0, err
+			}
+			return da.ShareID, nil
+		case pdu.PdutypeDeactivateAll:
+			continue
+		}
+	}
+	return 0, fmt.Errorf("rdp: did not receive demand active")
+}
+
+func (c *Client) waitFontMap() error {
+	for i := 0; i < 16; i++ {
+		msg, err := c.receiveIO()
+		if err != nil {
+			return fmt.Errorf("rdp: read font map: %w", err)
+		}
+		if msg.FastPath {
+			continue
+		}
+		sc, err := pdu.ReadShareControl(msg.Payload)
+		if err != nil {
+			return err
+		}
+		if sc.PduType != pdu.PdutypeData {
+			continue
+		}
+		sd, err := pdu.ReadShareData(sc.Body)
+		if err != nil {
+			return err
+		}
+		if sd.PduType2 == pdu.Pdutype2SaveSession {
+			c.saveSession(sd.Body)
+		}
+		if sd.PduType2 == pdu.Pdutype2FontMap {
+			c.active = true
+			return nil
+		}
+	}
+	return fmt.Errorf("rdp: did not receive font map")
+}
+
+// licensing reads licensing PDUs until the server lets the session proceed,
+// answering a License Request and a Platform Challenge when the server runs
+// the licensing exchange (MS-RDPELE) instead of accepting the client at once.
+func (c *Client) licensing() error {
+	var keys *licenseKeys
+	for i := 0; i < 8; i++ {
+		msg, err := c.receiveIO()
+		if err != nil {
+			return fmt.Errorf("rdp: read licensing: %w", err)
+		}
+		if msg.FastPath {
+			continue
+		}
+		payload := msg.Payload
+		encrypt := false
+		if c.mcs.Sec != nil {
+			encrypt = msg.SecFlags&sec.FlagLicenseEncrypt != 0
+		} else {
+			if len(payload) < 4 {
+				return fmt.Errorf("rdp: licensing pdu too short")
+			}
+			payload = payload[4:] // basic security header
+		}
+		m, err := pdu.ReadLicensing(payload)
+		if err != nil {
+			return err
+		}
+		if m.Done {
+			return nil
+		}
+		var reply []byte
+		switch m.Type {
+		case pdu.LicenseRequest:
+			if keys, reply, err = c.newLicenseRequest(m); err != nil {
+				return err
+			}
+		case pdu.PlatformChallenge:
+			if keys == nil {
+				return fmt.Errorf("license: platform challenge before a license request")
+			}
+			reply = keys.challengeResponse(m.EncryptedChallenge, c.creds.Username, c.name)
+		default:
+			continue
+		}
+		if err := c.mcs.SendSec(c.mcs.Server.IOChannelID, sec.FlagLicensePkt, encrypt, reply); err != nil {
+			return fmt.Errorf("rdp: send licensing: %w", err)
+		}
+	}
+	return fmt.Errorf("rdp: licensing did not complete")
+}
+
+const nameLimit = 15
+
+func hostName() string {
+	host, _ := os.Hostname()
+	return clientName(host)
+}
+
+func clientName(host string) string {
+	host, _, _ = strings.Cut(host, ".")
+	if host = strings.TrimSpace(host); host == "" {
+		return "rdp"
+	}
+	if r := []rune(host); len(r) > nameLimit {
+		host = string(r[:nameLimit])
+	}
+	return host
+}
+
+type licenseKeys struct {
+	macSalt []byte
+	key     []byte
+}
+
+func (c *Client) newLicenseRequest(m *pdu.LicenseMessage) (*licenseKeys, []byte, error) {
+	cert := m.ServerCertificate
+	if len(cert) == 0 {
+		cert = c.mcs.Server.ServerCertificate
+	}
+	if len(cert) == 0 {
+		return nil, nil, fmt.Errorf("license: the server sent no certificate for the licensing exchange")
+	}
+	pub, err := sec.ParseServerCertificate(cert)
+	if err != nil {
+		return nil, nil, fmt.Errorf("license: server certificate: %w", err)
+	}
+	clientRandom := make([]byte, 32)
+	preMaster := make([]byte, 48)
+	if _, err := rand.Read(clientRandom); err != nil {
+		return nil, nil, err
+	}
+	if _, err := rand.Read(preMaster); err != nil {
+		return nil, nil, err
+	}
+	encrypted := append(sec.RSAEncrypt(pub, preMaster), make([]byte, 8)...)
+	macSalt, key := sec.LicenseKeys(clientRandom, m.ServerRandom, preMaster)
+	reply := pdu.BuildNewLicenseRequest(clientRandom, encrypted, c.creds.Username, c.name)
+	return &licenseKeys{macSalt: macSalt, key: key}, reply, nil
+}
+
+// challengeResponse decrypts the platform challenge and answers it with the
+// client's hardware ID, both encrypted and covered by one MAC.
+func (k *licenseKeys) challengeResponse(encryptedChallenge []byte, user, name string) []byte {
+	challenge := sec.RC4(k.key, encryptedChallenge)
+	data := pdu.PlatformChallengeResponseData(challenge)
+	sum := sha256.Sum256([]byte(name + "/" + user))
+	hwid := make([]byte, 20)
+	binary.LittleEndian.PutUint32(hwid, pdu.PlatformID)
+	copy(hwid[4:], sum[:16])
+	mac := sec.LicenseMAC(k.macSalt, append(bytes.Clone(data), hwid...))
+	return pdu.BuildPlatformChallengeResponse(sec.RC4(k.key, data), sec.RC4(k.key, hwid), mac)
+}
+
+func (c *Client) askPassword() error {
+	if c.passwordPrompt == nil || c.creds.Password != "" || c.passwordAsked {
+		return nil
+	}
+	c.passwordAsked = true
+	password, err := c.passwordPrompt()
+	if err != nil {
+		return err
+	}
+	c.creds.Password = password
+	c.rearm()
+	return nil
+}
+
+// Active reports whether the capability exchange and finalization completed, so
+// the session is ready to receive graphics updates.
+func (c *Client) Active() bool {
+	return c.active
+}
+
+// UserChannel returns the MCS user channel assigned by the server, valid after
+// Connect.
+func (c *Client) UserChannel() uint16 {
+	if c.mcs == nil {
+		return 0
+	}
+	return c.mcs.UserID
+}
+
+// IOChannel returns the MCS I/O channel, valid after Connect.
+func (c *Client) IOChannel() uint16 {
+	if c.mcs == nil || c.mcs.Server == nil {
+		return 0
+	}
+	return c.mcs.Server.IOChannelID
+}
+
+// Close closes the connection.
+func (c *Client) Close() error {
+	c.closeOnce.Do(func() {
+		if c.done != nil {
+			close(c.done)
+		}
+	})
+	c.closeDrives()
+	if c.gfx != nil {
+		_ = c.gfx.dec.Close()
+	}
+	if c.conn != nil {
+		return c.conn.Close()
+	}
+	return nil
+}
+
+// SelectedProtocol reports which security protocol the server chose.
+func (c *Client) SelectedProtocol() uint32 {
+	return c.x224.SelectedProtocol
+}
+
+// NLA reports whether the server checked the password with CredSSP before the session.
+func (c *Client) NLA() bool {
+	return c.x224.SelectedProtocol&x224.ProtocolHybrid != 0
+}
+
+func (c *Client) rearm() {
+	if c.raw != nil {
+		_ = c.raw.SetDeadline(time.Now().Add(c.timeout))
+	}
+}
+
+// dialServer opens the TCP connection and the TPKT and X.224 layers on it.
+func (c *Client) dialServer() (net.Conn, error) {
+	var tcp net.Conn
+	var err error
+	if c.dial != nil {
+		tcp, err = c.dial("tcp", c.addr)
+	} else {
+		tcp, err = net.DialTimeout("tcp", c.addr, c.timeout)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("rdp: dial %s: %w", c.addr, err)
+	}
+	c.raw = tcp
+	c.rearm()
+	c.tpkt = tpkt.New(tcp)
+	c.x224 = x224.New(c.tpkt)
+	return tcp, nil
+}
+
+// exchangeKeys sends the client random under the server's RSA key and turns on
+// Standard RDP Security for every PDU that follows (MS-RDPBCGR 5.3.4).
+func (c *Client) exchangeKeys() error {
+	server := c.mcs.Server
+	if server.EncryptionMethod == 0 {
+		return fmt.Errorf("rdp: the server selected no encryption method")
+	}
+	pub, err := sec.ParseServerCertificate(server.ServerCertificate)
+	if err != nil {
+		return fmt.Errorf("rdp: server certificate: %w", err)
+	}
+	c.fingerprint = sec.Fingerprint(pub)
+	if err := c.checkFingerprint(c.fingerprint); err != nil {
+		return err
+	}
+
+	clientRandom := make([]byte, 32)
+	if _, err := rand.Read(clientRandom); err != nil {
+		return err
+	}
+	encrypted := sec.RSAEncrypt(pub, clientRandom)
+	size := len(encrypted) + 8
+	body := []byte{byte(size), byte(size >> 8), byte(size >> 16), byte(size >> 24)}
+	body = append(body, encrypted...)
+	body = append(body, make([]byte, 8)...)
+	if err := c.mcs.SendSec(server.IOChannelID, sec.FlagExchangePkt|sec.FlagLicenseEncrypt, false, body); err != nil {
+		return fmt.Errorf("rdp: send security exchange: %w", err)
+	}
+
+	ctx, err := sec.NewClient(server.EncryptionMethod, clientRandom, server.ServerRandom)
+	if err != nil {
+		return err
+	}
+	c.mcs.Sec = ctx
+	return nil
+}
+
+// StandardRDPSecurity reports whether the connection uses Standard RDP
+// Security instead of TLS.
+func (c *Client) StandardRDPSecurity() bool {
+	return c.mcs != nil && c.mcs.Sec != nil
+}

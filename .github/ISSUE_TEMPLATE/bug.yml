@@ -1,0 +1,49 @@
+name: Bug report
+description: Reproducible issue with the SDK or a platform backend
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: "Do not include credentials, private desktop screenshots, clipboard contents or personal data. Report vulnerabilities privately; see SECURITY.md."
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      description: Include the exact module version or source snapshot.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS version, architecture, Go version, CGO_ENABLED, GPU/driver and display backend when relevant.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Core / desktop
+        - Native capture / input
+        - Session
+        - RFB
+        - RDP
+        - Codec / GPU
+        - WASM / WASI / Rust
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Include minimal Go code or diagnostic commands, expected and actual behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Sanitized report or logs
+      description: Use the one-click JSON report or GPU-only mode where appropriate; no private pixels.

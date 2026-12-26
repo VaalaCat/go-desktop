@@ -1,0 +1,23 @@
+name: Feature proposal
+description: Propose a capability, interface or compatibility improvement
+title: "[proposal] "
+body:
+  - type: textarea
+    id: usecase
+    attributes:
+      label: Use case and consumer
+      description: What problem should a Go/native/WASM client be able to solve?
+    validations:
+      required: true
+  - type: textarea
+    id: boundary
+    attributes:
+      label: Proposed API or architectural boundary
+      description: What belongs in the library versus a host application? Include platform limitations and CGO implications.
+    validations:
+      required: true
+  - type: textarea
+    id: validation
+    attributes:
+      label: Acceptance criteria
+      description: Describe interoperability, correctness, resource use and performance tests.

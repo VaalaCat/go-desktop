@@ -1,0 +1,35 @@
+go 1.27.4
+
+use (
+	.
+	./accessibility
+	./accessibility/sessionbridge
+	./cmd/go-desktop
+	./codec/h264/hwcodec
+	./codec/video/hwcodec
+	./examples/scrcpy-decode
+	./idl/pb
+	./media/mpegts
+	./protocol/onvif
+	./protocol/rdp
+	./protocol/rtsp
+	./protocol/scrcpy
+)
+
+// The candidate versions are not published yet. Local replacements are
+// workspace-only; consumers of tagged modules never inherit them.
+replace (
+	github.com/VaalaCat/go-desktop v0.1.0 => .
+	github.com/VaalaCat/go-desktop/accessibility v0.1.0 => ./accessibility
+	github.com/VaalaCat/go-desktop/accessibility/sessionbridge v0.1.0 => ./accessibility/sessionbridge
+	github.com/VaalaCat/go-desktop/cmd/go-desktop v0.1.0 => ./cmd/go-desktop
+	github.com/VaalaCat/go-desktop/codec/h264/hwcodec v0.1.0 => ./codec/h264/hwcodec
+	github.com/VaalaCat/go-desktop/codec/video/hwcodec v0.1.0 => ./codec/video/hwcodec
+	github.com/VaalaCat/go-desktop/examples/scrcpy-decode v0.1.0 => ./examples/scrcpy-decode
+	github.com/VaalaCat/go-desktop/idl/pb v0.1.0 => ./idl/pb
+	github.com/VaalaCat/go-desktop/media/mpegts v0.1.0 => ./media/mpegts
+	github.com/VaalaCat/go-desktop/protocol/onvif v0.1.0 => ./protocol/onvif
+	github.com/VaalaCat/go-desktop/protocol/rdp v0.1.0 => ./protocol/rdp
+	github.com/VaalaCat/go-desktop/protocol/rtsp v0.1.0 => ./protocol/rtsp
+	github.com/VaalaCat/go-desktop/protocol/scrcpy v0.1.0 => ./protocol/scrcpy
+)

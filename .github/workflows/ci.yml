@@ -1,0 +1,122 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CGO_ENABLED: "0"
+
+jobs:
+  core:
+    name: Core / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - run: go test ./...
+        env:
+          GOWORK: "off"
+
+  modules:
+    name: Workspace module tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.work
+          cache-dependency-path: "**/go.sum"
+      - run: bash scripts/test.sh
+      - run: bash scripts/release-rehearsal.sh
+      - name: Build single binary with embedded Web assets
+        run: bash scripts/build-release.sh
+      - name: Smoke-test the single binary over Web, VNC, and RDP
+        run: GO_DESKTOP_TEST_BINARY="$PWD/dist/release/go-desktop" go test -count=1 -run '^TestServeSharedDesktop$' ./cmd/go-desktop
+
+  portable:
+    name: Build / ${{ matrix.goos }}-${{ matrix.goarch }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {goos: linux, goarch: amd64}
+          - {goos: linux, goarch: arm64}
+          - {goos: darwin, goarch: amd64}
+          - {goos: darwin, goarch: arm64}
+          - {goos: windows, goarch: amd64}
+          - {goos: windows, goarch: arm64}
+          - {goos: js, goarch: wasm}
+          - {goos: wasip1, goarch: wasm}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.work
+          cache-dependency-path: "**/go.sum"
+      - shell: bash
+        run: |
+          if [ "$GOOS" = js ]; then
+            go build -o /tmp/go-desktop-browser.wasm ./cmd/go-desktop-browser
+          elif [ "$GOOS" = wasip1 ]; then
+            go build -buildmode=c-shared -o /tmp/go-desktop-wasi.wasm ./cmd/go-desktop-wasi
+          else
+            go build ./...
+            go build -o /tmp/go-desktop ./cmd/go-desktop
+            (cd codec/h264/hwcodec && go build ./cmd/go-desktop-gpu-check)
+          fi
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+
+  mobile-client:
+    name: Android and iOS client build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - shell: bash
+        run: |
+          for target in android ios; do
+            GOOS="$target" GOARCH=arm64 CGO_ENABLED=0 GOWORK=off go build . ./desktop ./frame ./protocol/rfb ./protocol/session ./protocol/rfb/host ./protocol/session/host ./transport/...
+          done
+
+  fuzz-smoke:
+    name: Untrusted wire parser fuzz smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - env:
+          GOWORK: "off"
+        run: |
+          go test ./protocol/session -run '^$' -fuzz '^FuzzFrameCodecApply$' -fuzztime=10s -parallel=2
+          go test ./protocol/rfb -run '^$' -fuzz '^FuzzClientMessage$' -fuzztime=10s -parallel=2
+          go test ./codec/lossless -run '^$' -fuzz '^FuzzResidualANSDecode$' -fuzztime=10s -parallel=2

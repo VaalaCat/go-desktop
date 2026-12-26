@@ -1,0 +1,8 @@
+The Windows Media Foundation / D3D11 ABI files com.go, d3d11.go, dxgi.go,
+encode.go, guid.go, mftenumex_amd64.go, mftenumex_arm64.go and sys.go
+originate from github.com/shibukawa/hwmediacodec v0.6.0
+(internal/mediafoundation/sys), licensed under Apache License 2.0.
+They are retained as a private ABI dependency because the upstream package
+is internal and does not export a native surface encoder/decoder contract.
+go-desktop's additional native surface calls are in native_windows.go.
+com.go modified: bound blob size and validate returned byte count.

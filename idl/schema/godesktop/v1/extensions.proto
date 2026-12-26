@@ -1,0 +1,104 @@
+syntax = "proto3";
+package godesktop.v1;
+option go_package = "github.com/VaalaCat/go-desktop/idl/pb/v1;godesktopv1";
+
+// Optional portable metadata types for caller-owned foreign hosts. Not the
+// Direct Session wire format: raw encoded samples and file chunks stay in byte
+// buffers, and authentication/authorization are always caller responsibilities.
+enum VideoCodec {
+  VIDEO_CODEC_UNSPECIFIED = 0;
+  VIDEO_CODEC_H264 = 1;
+  VIDEO_CODEC_H265 = 2;
+  VIDEO_CODEC_AV1 = 3;
+  VIDEO_CODEC_VP8 = 4;
+  VIDEO_CODEC_VP9 = 5;
+}
+message NativeVideoInfo {
+  VideoCodec codec = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+  uint64 sequence = 4;
+  bool reset = 5;
+  bool keyframe = 6;
+  sint64 pts = 7;
+  uint32 time_scale = 8; // zero for legacy H264
+  uint32 configuration_bytes = 9;
+  uint32 access_unit_bytes = 10;
+}
+message NativeExtensionFeatures {
+  bool files = 1;
+  bool semantic = 2;
+  bool semantic_actions = 3;
+  bool virtual_outputs = 4;
+  bool virtual_output_management = 5;
+}
+message FileEntryInfo {
+  string name = 1; // display name, never filesystem authority
+  uint64 size = 2;
+}
+message FileOfferInfo {
+  uint64 generation = 1;
+  repeated FileEntryInfo files = 2;
+}
+message FileChunkInfo {
+  uint64 generation = 1;
+  uint32 index = 2;
+  uint64 offset = 3;
+  uint32 length = 4;
+}
+enum SemanticCoordinates {
+  SEMANTIC_COORDINATES_UNSPECIFIED = 0;
+  SEMANTIC_COORDINATES_ATSPI_SCREEN = 1;
+  SEMANTIC_COORDINATES_AX_SCREEN_POINTS = 2;
+  SEMANTIC_COORDINATES_UIA_SCREEN = 3;
+}
+enum SemanticActionKind {
+  SEMANTIC_ACTION_UNSPECIFIED = 0;
+  SEMANTIC_ACTION_INVOKE = 1;
+  SEMANTIC_ACTION_FOCUS = 2;
+  SEMANTIC_ACTION_SET_TEXT = 3;
+}
+message SemanticBounds {
+  sint32 x = 1;
+  sint32 y = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+}
+message SemanticState {
+  bool visible = 1;
+  bool showing = 2;
+  bool enabled = 3;
+  bool focusable = 4;
+  bool focused = 5;
+  bool editable = 6;
+  bool protected = 7;
+}
+message SemanticActionDescriptor {
+  SemanticActionKind kind = 1;
+  string name = 2;
+}
+message SemanticNodeInfo {
+  string ref = 1; // opaque, short-lived peer token
+  string parent = 2;
+  string role = 3;
+  string name = 4; // opt-in; never populated for protected nodes
+  SemanticState state = 5;
+  SemanticBounds bounds = 6;
+  repeated SemanticActionDescriptor actions = 7;
+  uint32 child_count = 8;
+}
+message SemanticSnapshotInfo {
+  SemanticCoordinates coordinates = 1;
+  string root = 2;
+  repeated SemanticNodeInfo nodes = 3;
+  bool truncated = 4;
+  int64 observed_from_unix_nanos = 5;
+  int64 observed_until_unix_nanos = 6;
+  int64 expires_at_unix_nanos = 7;
+}
+message VirtualOutputInfo {
+  string id = 1;
+  string name = 2;
+  bool enabled = 3;
+  string capture_display_id = 4;
+}

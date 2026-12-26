@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#17191d">
+  <title>Remote Desktop · go-desktop</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='2' y='4' width='20' height='14' rx='2' fill='%238bb3a5'/%3E%3Cpath d='M8 22h8m-4-4v4' stroke='%238bb3a5' stroke-width='2'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./viewer.css">
+</head>
+<body>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="i-display" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z"/><circle cx="12" cy="12" r="2.5"/></symbol>
+    <symbol id="i-pointer" viewBox="0 0 24 24"><path d="m5 3 14 10-6 .8-2.5 5.7L5 3Z"/></symbol>
+    <symbol id="i-trackpad" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M3 15h18m-9 0v4"/></symbol>
+    <symbol id="i-touch" viewBox="0 0 24 24"><path d="M9 13V5a2 2 0 0 1 4 0v5l5 1a2 2 0 0 1 1.6 2.4l-.9 5a3 3 0 0 1-3 2.6h-3.8a3 3 0 0 1-2.4-1.2L5 14a2 2 0 0 1 3-2l1 1Z"/></symbol>
+    <symbol id="i-keyboard" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h1m4 0h1m4 0h2M6 13h1m3 0h7m-8 3h6"/></symbol>
+    <symbol id="i-view" viewBox="0 0 24 24"><path d="M8 4H4v4m12-4h4v4M4 16v4h4m12-4v4h-4"/><rect x="8" y="8" width="8" height="8" rx="1"/></symbol>
+    <symbol id="i-keys" viewBox="0 0 24 24"><path d="M9 7a2 2 0 1 0-2 2h10a2 2 0 1 0-2-2v10a2 2 0 1 0 2-2H7a2 2 0 1 0 2 2Z"/></symbol>
+    <symbol id="i-clipboard" viewBox="0 0 24 24"><rect x="8" y="3" width="8" height="4" rx="1"/><path d="M8 5H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2m-8 7h8m-8 4h6"/></symbol>
+    <symbol id="i-clients" viewBox="0 0 24 24"><rect x="3" y="4" width="13" height="10" rx="2"/><rect x="14" y="11" width="7" height="10" rx="1.5"/><path d="M6 18h6m-3-4v4"/></symbol>
+    <symbol id="i-fullscreen" viewBox="0 0 24 24"><path d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5"/></symbol>
+    <symbol id="i-exit" viewBox="0 0 24 24"><path d="M4 9h5V4m11 5h-5V4M4 15h5v5m11-5h-5v5"/></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24"><path d="M5 12h.01m7 0h.01m7 0h.01" stroke-width="3.5"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></symbol>
+    <symbol id="i-back" viewBox="0 0 24 24"><path d="m14 6-6 6 6 6"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+  </svg>
+  <header class="topbar">
+    <div class="identity">
+      <div class="brand" aria-label="go-desktop"><svg aria-hidden="true"><use href="#i-display"/></svg><span>go-desktop</span></div>
+      <span id="status" class="status" data-phase="loading" role="status">Loading</span>
+    </div>
+    <div class="controls" role="group" aria-label="Remote desktop controls">
+      <button id="input-mode" class="tool mode-tool" type="button" aria-label="Read only" aria-pressed="true" title="Toggle keyboard and pointer control" disabled><svg aria-hidden="true"><use data-icon href="#i-eye"/></svg><span>Read only</span></button>
+      <button id="touch-mode" class="tool mode-tool" type="button" aria-label="Trackpad" aria-pressed="false" title="Switch Trackpad / Direct touch"><svg aria-hidden="true"><use data-icon href="#i-trackpad"/></svg><span>Trackpad</span></button>
+      <button id="keyboard" class="tool" type="button" aria-label="Keyboard" aria-pressed="false" aria-controls="soft-keys" title="Keyboard" disabled><svg aria-hidden="true"><use href="#i-keyboard"/></svg><span class="wide-label">Keyboard</span></button>
+      <div class="control-divider desktop-only" aria-hidden="true"></div>
+      <button class="tool desktop-only" type="button" data-panel="view" aria-expanded="false" aria-controls="popover"><svg aria-hidden="true"><use href="#i-view"/></svg>View<svg class="chevron" aria-hidden="true"><use href="#i-chevron"/></svg></button>
+      <button class="tool desktop-only" type="button" data-panel="keys" aria-expanded="false" aria-controls="popover"><svg aria-hidden="true"><use href="#i-keys"/></svg>Keys<svg class="chevron" aria-hidden="true"><use href="#i-chevron"/></svg></button>
+      <button class="tool desktop-only" type="button" data-panel="clipboard" aria-expanded="false" aria-controls="popover"><svg aria-hidden="true"><use href="#i-clipboard"/></svg>Clipboard</button>
+      <button class="tool desktop-only" type="button" data-panel="clients" aria-expanded="false" aria-controls="popover"><svg aria-hidden="true"><use href="#i-clients"/></svg>Clients<svg class="chevron" aria-hidden="true"><use href="#i-chevron"/></svg></button>
+      <button class="tool desktop-only" type="button" data-action="fullscreen" aria-label="Fullscreen" title="Fullscreen"><svg aria-hidden="true"><use data-icon href="#i-fullscreen"/></svg></button>
+      <button class="tool mobile-only" type="button" data-panel="more" aria-label="More" aria-expanded="false" aria-controls="popover" title="More"><svg aria-hidden="true"><use href="#i-more"/></svg></button>
+    </div>
+  </header>
+  <main id="stage" class="stage" aria-label="Remote display">
+    <div id="canvas-stack" class="canvas-stack" hidden>
+      <canvas id="screen" width="1" height="1" aria-label="Remote desktop framebuffer" tabindex="0"></canvas>
+      <canvas id="cursor" width="1" height="1" aria-hidden="true"></canvas>
+    </div>
+    <svg id="local-cursor" class="local-cursor" viewBox="0 0 22 24" aria-hidden="true" hidden><path d="M2 2v17l4.5-4 3.7 7 3-1.4-3.5-7h6.6Z"/></svg>
+    <form id="connect-card" class="connection-card" autocomplete="off" aria-labelledby="card-title">
+      <div class="card-icon"><svg aria-hidden="true"><use data-icon href="#i-display"/></svg></div>
+      <h1 id="card-title">Opening remote desktop</h1>
+      <p id="card-description">Checking connection settings…</p>
+      <dl id="rdp-details" class="client-rows" hidden></dl>
+      <p id="rdp-feedback" class="hint" role="status" hidden></p>
+      <div id="login-field" class="field login-field" hidden>
+        <label for="login-password">Password</label>
+        <input id="login-password" type="password" maxlength="8" disabled autocomplete="off" aria-describedby="card-error">
+      </div>
+      <p id="card-error" class="error" role="alert" hidden></p>
+      <div id="card-actions" class="card-actions" hidden>
+        <button id="connect" class="primary" type="submit">Connect</button>
+        <button id="card-settings" class="secondary" type="button" data-panel="clients" aria-expanded="false" aria-controls="popover">Connection settings</button>
+      </div>
+    </form>
+    <aside id="stats" class="stats" aria-label="Stream stats" hidden>
+      <h2><i aria-hidden="true"></i>Stream stats</h2>
+      <dl>
+        <dt>Protocol</dt><dd id="stats-protocol">RFB / WebSocket</dd>
+        <dt>Mode</dt><dd id="stats-mode">—</dd>
+        <dt>Resolution</dt><dd id="stats-size">—</dd>
+        <dt>FPS</dt><dd id="stats-fps">—</dd>
+        <dt>Frames</dt><dd id="stats-frames">—</dd>
+        <dt>Latency</dt><dd title="RFB does not report end-to-end latency">Not reported</dd>
+        <dt>Zoom</dt><dd id="stats-zoom">—</dd>
+        <dt>Input</dt><dd id="stats-input">Read only</dd>
+        <dt>Touch mode</dt><dd id="stats-touch">—</dd>
+      </dl>
+    </aside>
+    <p id="operation-error" class="operation-error error" role="status" hidden></p>
+  </main>
+  <div id="soft-keys" class="soft-keys" role="group" aria-label="Remote keyboard shortcuts" hidden>
+    <button type="button" data-modifier="Control" aria-pressed="false">Ctrl</button>
+    <button type="button" data-modifier="Alt" aria-pressed="false">Alt</button>
+    <button type="button" data-modifier="Shift" aria-pressed="false">Shift</button>
+    <button type="button" data-key="Escape">Esc</button>
+    <button type="button" data-key="Tab">Tab</button>
+    <button type="button" data-key="ArrowLeft" aria-label="Left arrow">←</button>
+    <button type="button" data-key="ArrowUp" aria-label="Up arrow">↑</button>
+    <button type="button" data-key="ArrowDown" aria-label="Down arrow">↓</button>
+    <button type="button" data-key="ArrowRight" aria-label="Right arrow">→</button>
+  </div>
+  <textarea id="soft-input" class="soft-input" tabindex="-1" rows="1" aria-label="Type on the remote desktop" autocapitalize="off" autocomplete="off" spellcheck="false" enterkeyhint="enter" hidden></textarea>
+
+  <div id="popover" class="popover" popover="auto" aria-label="Desktop options">
+    <div class="popover-heading">
+      <button id="popover-back" class="tool" type="button" aria-label="Back to More" hidden><svg aria-hidden="true"><use href="#i-back"/></svg></button>
+      <h2 id="popover-title">View</h2>
+      <button id="popover-close" class="tool" type="button" aria-label="Close"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+    </div>
+    <section id="panel-more" class="popover-body menu" hidden>
+      <button type="button" data-subpanel="view"><svg aria-hidden="true"><use href="#i-view"/></svg>View</button>
+      <button type="button" data-subpanel="keys"><svg aria-hidden="true"><use href="#i-keys"/></svg>Keys</button>
+      <button type="button" data-subpanel="clipboard"><svg aria-hidden="true"><use href="#i-clipboard"/></svg>Clipboard</button>
+      <button type="button" data-subpanel="clients"><svg aria-hidden="true"><use href="#i-clients"/></svg>Clients</button>
+      <button type="button" data-action="fullscreen"><svg aria-hidden="true"><use data-icon href="#i-fullscreen"/></svg><span>Fullscreen</span></button>
+    </section>
+    <section id="panel-view" class="popover-body" hidden>
+      <div class="menu-group">
+        <div class="group-label"><span>Zoom</span><output id="zoom-value">—</output></div>
+        <div class="zoom-controls">
+          <button type="button" data-frame-action data-zoom="out" aria-label="Zoom out"><svg aria-hidden="true"><use href="#i-minus"/></svg></button>
+          <button type="button" data-frame-action data-zoom="fit" aria-pressed="true">Fit</button>
+          <button type="button" data-frame-action data-zoom="actual" aria-pressed="false">1:1</button>
+          <button type="button" data-frame-action data-zoom="in" aria-label="Zoom in"><svg aria-hidden="true"><use href="#i-plus"/></svg></button>
+        </div>
+        <p class="hint" id="pan-hint">Alt-drag or Alt-scroll to pan when zoomed.</p>
+      </div>
+      <div class="menu-group field">
+        <label for="quality">Picture quality</label>
+        <select id="quality" aria-describedby="quality-hint">
+          <option value="auto">Auto</option><option value="exact">Exact (Lossless)</option><option value="balanced">Balanced</option><option value="fast">Fast</option>
+        </select>
+        <p class="hint" id="quality-hint">Changes reconnect. JPEG requires server support.</p>
+      </div>
+      <div class="menu-group">
+        <label class="switch-row">Follow cursor<input id="follow" type="checkbox" checked></label>
+        <label class="switch-row">Stream stats<input id="show-stats" type="checkbox"></label>
+      </div>
+      <div class="menu-group menu">
+        <button id="save" type="button" data-frame-action>Save screenshot</button>
+        <button id="reconnect" type="button">Reconnect</button>
+        <button id="disconnect" class="danger" type="button" disabled>Disconnect</button>
+      </div>
+    </section>
+    <section id="panel-keys" class="popover-body menu" hidden>
+      <button type="button" data-chord="Control Alt Delete" disabled>Ctrl+Alt+Del</button>
+      <button type="button" data-chord="Alt Tab" disabled>Alt+Tab</button>
+      <button type="button" data-chord="Alt F4" disabled>Alt+F4</button>
+      <button type="button" data-chord="Meta" disabled>Super</button>
+      <button type="button" data-chord="Control Escape" disabled>Ctrl+Esc</button>
+    </section>
+    <section id="panel-clipboard" class="popover-body" hidden>
+      <div class="field">
+        <label for="clip-text">Text to send</label>
+        <textarea id="clip-text" rows="4" placeholder="Paste or type here" spellcheck="false"></textarea>
+      </div>
+      <div class="button-row"><button id="paste-local" class="secondary" type="button">Paste from device</button><button id="send-clip" class="primary" type="button" disabled>Send text</button></div>
+      <div class="menu-group field">
+        <label for="clip-remote">From remote desktop</label>
+        <textarea id="clip-remote" rows="2" readonly placeholder="No text received" spellcheck="false"></textarea>
+        <div class="button-row"><button id="copy-remote" class="secondary" type="button" disabled>Copy remote text</button></div>
+      </div>
+      <p id="clip-feedback" class="hint" role="status" hidden></p>
+    </section>
+    <section id="panel-clients" class="popover-body" hidden>
+      <dl id="client-rows" class="client-rows"></dl>
+      <p id="client-feedback" class="hint" role="status" hidden></p>
+      <details id="connection-settings" class="settings">
+        <summary>Connection settings</summary>
+        <form id="settings-form" autocomplete="off">
+          <div class="field"><label for="endpoint">Endpoint</label><input id="endpoint" value="/vnc" required spellcheck="false" autocapitalize="none"></div>
+          <div class="field"><label for="password">Password</label><input id="password" type="password" maxlength="8" autocomplete="off" placeholder="Optional"></div>
+          <div class="field"><label for="encoding">Encoding</label><select id="encoding"><option value="auto">Auto</option><option value="exact">Exact (Lossless)</option><option value="balanced">Balanced</option><option value="fast">Fast</option></select></div>
+          <p class="hint">Use a WebSocket URL or a path on this server.</p>
+          <button id="settings-connect" class="primary" type="submit">Connect</button>
+          <p id="settings-error" class="error" role="alert" hidden></p>
+        </form>
+      </details>
+    </section>
+  </div>
+  <script type="module" src="./viewer.js"></script>
+</body>
+</html>
