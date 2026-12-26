@@ -303,15 +303,27 @@ func TestScaledViewportSessionControl(t *testing.T) {
 		if !c.Features().Has(wantFeatures) {
 			t.Fatalf("features %#x", c.Features())
 		}
-		read := func(want image.Point) {
+		read := func(want image.Point, waitForFinalSize bool) {
 			t.Helper()
-			u, e := c.NextVisual(ctx)
-			check(e)
-			if u.Size() != want || u.Mode != session.VisualLossless || !u.Reset || !bytes.Equal(u.Frame.Buffer.Row(want.Y-1, want.X-1, 1), viewportColor) {
-				t.Fatalf("want complete %v, got %v mode %v reset=%t", want, u.Size(), u.Mode, u.Reset)
+			for {
+				u, err := c.NextVisual(ctx)
+				if err != nil {
+					t.Fatalf("read complete %v: %v", want, err)
+				}
+				size := u.Size()
+				if u.Mode != session.VisualLossless || !u.Reset || u.Frame.Buffer == nil || !bytes.Equal(u.Frame.Buffer.Row(size.Y-1, size.X-1, 1), viewportColor) {
+					t.Fatalf("want complete %v, got %v mode %v reset=%t", want, size, u.Mode, u.Reset)
+				}
+				if size == want {
+					return
+				}
+				if !waitForFinalSize {
+					t.Fatalf("want size %v, got %v", want, size)
+				}
+				// 已预取的可靠帧可包含中间尺寸，按顺序读到最后一次缩放。
 			}
 		}
-		read(image.Pt(1920, 1080))
+		read(image.Pt(1920, 1080), false)
 		attempt := func(position image.Point, buttons uint8, frameSize, want image.Point) {
 			t.Helper()
 			check(c.Input(ctx, desktop.Event{Kind: desktop.Pointer, Position: position, Buttons: buttons, FrameSize: frameSize}))
@@ -330,13 +342,13 @@ func TestScaledViewportSessionControl(t *testing.T) {
 		attempt(image.Pt(400, 300), 1, original, image.Pt(400, 300))
 		check(c.SetOutputSize(ctx, 50, image.Point{}))
 		attempt(image.Pt(420, 320), 1, original, image.Pt(420, 320))
-		read(image.Pt(960, 540))
+		read(image.Pt(960, 540), false)
 		attempt(image.Pt(430, 330), 1, original, image.Pt(430, 330))
 		attempt(image.Pt(-1, -1), 0, original, image.Pt(430, 330))
 		attempt(image.Pt(400, 300), 1, original, image.Pt(400, 300))
 		attempt(image.Pt(400, 300), 0, original, image.Pt(400, 300))
 		check(c.SetOutputSize(ctx, 100, image.Point{}))
-		read(image.Pt(1920, 1080))
+		read(image.Pt(1920, 1080), false)
 
 		pending := make(chan session.VisualUpdate, 1)
 		pendingErr := make(chan error, 1)
@@ -381,7 +393,7 @@ func TestScaledViewportSessionControl(t *testing.T) {
 		} {
 			t.Log(step.name)
 			check(step.op())
-			read(step.output)
+			read(step.output, step.name == "rapid updates")
 			switch step.name {
 			case "remote resize":
 				attempt(image.Pt(400, 200), 1, image.Pt(800, 450), image.Pt(500, 356))

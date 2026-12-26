@@ -22,7 +22,7 @@ jobs:
         run: |
           echo '::error::A release tag is required for manual runs.'
           exit 1
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
       - name: Verify the checked-out release tag
@@ -36,12 +36,12 @@ jobs:
             echo '::error::The checked-out commit does not match the requested release tag.'
             exit 1
           fi
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.work
           cache-dependency-path: "**/go.sum"
       - run: bash scripts/build-release.sh --all
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
           fail_on_unmatched_files: true
