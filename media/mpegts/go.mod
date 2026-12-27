@@ -3,7 +3,7 @@ module github.com/VaalaCat/go-desktop/media/mpegts
 go 1.27.1
 
 require (
-	github.com/VaalaCat/go-desktop v0.1.0
+	github.com/VaalaCat/go-desktop v0.2.0
 	github.com/bluenviron/mediacommon/v2 v2.11.0
 )
 

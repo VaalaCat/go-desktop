@@ -55,8 +55,9 @@ go-desktop serve --protocol rdp --rdp-listen 127.0.0.1:3389 --http='' \
 ```
 
 The username defaults to `desktop`. This authenticates a CLI application
-account, not an OS login. `--password` sets the shared Web/VNC/RDP password;
-`--rdp-password` overrides it for RDP. `serve` does not read a password from
+account, not an OS login. Without `--rdp-password`, RDP inherits `--password`.
+Use a separate RDP password to avoid VNC's eight-byte limit. `serve` does not
+read a password from
 `GO_DESKTOP_*`, a password file, or JSON. Command-line arguments may be
 visible to other processes. See [CLI configuration](../../docs/guides/cli-configuration.md).
 

@@ -9,6 +9,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/VaalaCat/go-desktop/internal/hostwake"
 	native "github.com/VaalaCat/go-desktop/protocol/session"
 )
 
@@ -130,13 +131,15 @@ func (s *Session) BeginExtension(q ExtensionRequest, data []byte) error {
 		defer cancel()
 		v, b, e := executeExtension(ctx, c, q, payload)
 		var out struct {
-			OK    bool   `json:"ok"`
-			Value any    `json:"value,omitempty"`
-			Error string `json:"error,omitempty"`
+			OK        bool   `json:"ok"`
+			Value     any    `json:"value,omitempty"`
+			Error     string `json:"error,omitempty"`
+			ErrorCode string `json:"error_code,omitempty"`
 		}
 		out.OK = e == nil
 		if e != nil {
-			out.Error = e.Error()
+			info := native.DescribeError(e)
+			out.Error, out.ErrorCode = info.Message, info.Code
 			if len(out.Error) > 1024 {
 				out.Error = out.Error[:1024]
 			}
@@ -145,7 +148,7 @@ func (s *Session) BeginExtension(q ExtensionRequest, data []byte) error {
 		}
 		metadata, err := json.Marshal(out)
 		if err != nil || len(metadata) > MaxExtensionMetadata || len(b) > native.MaxFileChunk {
-			metadata = []byte(`{"ok":false,"error":"extension response limit"}`)
+			metadata = []byte(`{"ok":false,"error":"extension response limit","error_code":"failed"}`)
 			b = nil
 		}
 		s.mu.Lock()
@@ -153,6 +156,7 @@ func (s *Session) BeginExtension(q ExtensionRequest, data []byte) error {
 		if s.status == Ready && s.client == c {
 			s.extensionPending = false
 			s.extensionResult = &ExtensionResult{Metadata: metadata, Data: b}
+			hostwake.Signal(s.change.Wake())
 		}
 	}()
 	return nil

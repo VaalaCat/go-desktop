@@ -9,8 +9,9 @@ bash scripts/build-release.sh
 ```
 
 The build writes `dist/release/go-desktop` (`go-desktop.exe` on Windows) with
-the Web viewer and its WASM runtime embedded. No Node.js or separate assets
-are needed. Use the binary's path below if it is not on your `PATH`.
+nine embedded Web assets, including the viewer component, Worker, input binding,
+and WASM runtime. No Node.js or separate assets are needed. Use the binary's path
+below if it is not on your `PATH`.
 
 ## Start with an interactive synthetic desktop
 
@@ -57,24 +58,34 @@ for native permissions.
 
 | Client | Default port | Connection |
 |---|---|---|
-| Web | `6080` | Open the Web URL printed at startup. The page uses RFB over WebSocket. |
+| Web | `6080` | Open the Web URL printed at startup. The page uses Native Session by default. |
 | VNC | `5900` | Open the host and port in a standard VNC viewer. |
 | RDP | `3389` | Open the host and port in an RDP client. The application username defaults to `desktop`. Verify the certificate fingerprint printed at startup. |
 
-**Clients** in the Web toolbar (under **More** on narrow screens) lists the
-native client addresses and the RDP TLS fingerprint. `--protocol vnc` (also
-`rfb`) disables RDP; `--protocol rdp` disables VNC and browser desktop access.
-For an RDP-only listener, also pass `--http=''`. Empty `--http`, `--vnc-listen`,
-or `--rdp-listen` disables that listener without changing the others allowed
-by `--protocol`.
+**Clients** lists the external client addresses and the RDP TLS fingerprint.
+Open **ⓘ Stream info** to see the actual encoding, FPS, bitrate in both
+directions, and cumulative traffic. On narrow screens, look under **More**.
 
-Set `--password` to require authentication. It applies to all enabled
-protocols unless overridden with `--vnc-password` (including Web) or
-`--rdp-password`. A shared password must fit VNC's eight-byte limit when VNC
-or Web is active. Use a longer separate RDP password. The browser prompts for
-the VNC/Web password when configured. `--tls-cert` and `--tls-key` enable
-HTTPS/WSS and set the RDP certificate. They do not encrypt raw VNC. For
-remote access, prefer a restricted authenticated tunnel; see the [VNC guide](vnc.md),
+The page discovers its endpoints through `GET /api/info`. With the default
+`--protocol all`, it uses `/session` plus the optional `/session/preview`
+WebSocket. `--protocol vnc` (or `rfb`) uses `/vnc` instead and disables RDP.
+`--protocol rdp` disables browser desktop access; add `--http=''` to turn off
+Web entirely. An empty `--http`, `--vnc-listen`, or `--rdp-listen` disables that
+listener, not the other listeners.
+
+Set `--password` for Native Web login; the browser posts it to `/api/auth`
+and receives a session cookie and token. VNC and RDP inherit that password
+unless overridden with `--vnc-password` or `--rdp-password`. TCP VNC and RFB
+WebSocket passwords are limited to eight bytes. To use a longer password for
+Native Web without VNC, keep `--protocol all` and pass `--vnc-listen=''`;
+`/vnc` is disabled if the inherited password is too long for VNC. To keep VNC,
+set a separate short `--vnc-password`. If RDP also uses the shared password,
+its limit is 128 UTF-8 bytes. See [CLI configuration](cli-configuration.md)
+for the complete password rules.
+
+For remote access, use a restricted authenticated tunnel or a trusted TLS
+certificate (`--tls-cert` and `--tls-key`) for HTTPS/WSS and RDP. Raw VNC is
+not encrypted by those flags. See the [VNC guide](vnc.md),
 [RDP guide](../../protocol/rdp/README.md), and [security policy](../../SECURITY.md).
 
 ## Capture over stdio
@@ -93,5 +104,5 @@ that starts `native-stdio` in the intended graphical session and verify the
 SSH host key.
 
 See [CLI configuration](cli-configuration.md) for flags and configuration
-sources, [browser embedding](../../examples/browser/README.md) for a custom
+sources, [browser embedding](../../web/README.md) for a custom
 viewer, or the [Go SDK guide](getting-started.md) to capture without the CLI.

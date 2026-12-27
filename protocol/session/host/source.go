@@ -10,6 +10,7 @@ import (
 
 	"github.com/VaalaCat/go-desktop/desktop"
 	"github.com/VaalaCat/go-desktop/frame"
+	"github.com/VaalaCat/go-desktop/internal/hostwake"
 	"github.com/VaalaCat/go-desktop/transport/queue"
 )
 
@@ -51,12 +52,13 @@ type source struct {
 	cursor                                        desktop.Cursor
 	clipboard                                     desktop.ClipboardSnapshot
 	events                                        chan InputEvent
+	inputWake                                     chan<- struct{}
 	eventBytes                                    int
 	closed                                        bool
 }
 
-func newSource(b *frame.Buffer) *source {
-	return &source{current: frame.PixelFrame{Buffer: b, Sequence: 1, Time: time.Now()}, frameChanged: make(chan struct{}), cursorChanged: make(chan struct{}), clipboardChanged: make(chan struct{}), events: make(chan InputEvent, 128)}
+func newSource(b *frame.Buffer, wake chan<- struct{}) *source {
+	return &source{current: frame.PixelFrame{Buffer: b, Sequence: 1, Time: time.Now()}, frameChanged: make(chan struct{}), cursorChanged: make(chan struct{}), clipboardChanged: make(chan struct{}), events: make(chan InputEvent, 128), inputWake: wake}
 }
 func (s *source) close() {
 	s.mu.Lock()
@@ -145,6 +147,7 @@ func (s *source) enqueue(ctx context.Context, e InputEvent) error {
 	select {
 	case s.events <- e:
 		s.eventBytes += e.size()
+		hostwake.Signal(s.inputWake)
 		return nil
 	default:
 		return queue.ErrFull

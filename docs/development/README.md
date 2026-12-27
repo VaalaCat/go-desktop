@@ -23,13 +23,16 @@ paths separately, for example `CGO_ENABLED=1 go test -race ./protocol/session`.
 
 ```sh
 CGO_ENABLED=0 go build ./...
+bash scripts/build-web.sh
 bash scripts/build-release.sh
 ```
 
-The first command builds the root module packages. The second writes a host
-CLI with its browser WASM assets embedded to `dist/release/`; it does not
-start a service or request capture permissions. Cross-builds check compilation,
-not native capture, input, or codec behavior.
+`go build` compiles the root module packages. `build-web.sh` writes the browser
+SDK, four type declarations, reference page, WASM, and matching Go runtime to
+`dist/web/`. `build-release.sh` uses `build-web.sh --embed` to stage the nine
+runtime assets and writes the self-contained host CLI to `dist/release/`.
+Neither script starts a service or requests capture permissions. Cross-builds
+check compilation, not native capture, input, or codec behavior.
 
 Run `gofmt` on changed Go files, add tests for changed behavior, and exercise
 any affected nested module. Use an isolated, authorized test desktop for

@@ -14,6 +14,8 @@ import (
 
 	"github.com/VaalaCat/go-desktop/desktop"
 	"github.com/VaalaCat/go-desktop/frame"
+	"github.com/VaalaCat/go-desktop/internal/errcode"
+	"github.com/VaalaCat/go-desktop/internal/hostwake"
 	"github.com/VaalaCat/go-desktop/media"
 	native "github.com/VaalaCat/go-desktop/protocol/session"
 	"github.com/VaalaCat/go-desktop/transport/queue"
@@ -28,7 +30,7 @@ const (
 	Failed
 )
 
-var ErrClosed = errors.New("session host: closed or unavailable")
+var ErrClosed = errcode.New("closed", "session host: closed or unavailable")
 
 type Options struct {
 	Cursor, Clipboard, Input    bool
@@ -76,6 +78,7 @@ type FrameInfo struct {
 }
 type Session struct {
 	stream           *queue.Stream
+	change           *hostwake.Change
 	picture          *queue.Stream
 	preview          *queue.Datagrams
 	cancel           context.CancelFunc
@@ -146,8 +149,22 @@ func newSession(capacity, max int, trusted bool, opt Options) (*Session, context
 		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Session{stream: q, picture: picture, preview: preview, cancel: cancel, status: Connecting, opt: opt, commands: make(chan InputEvent, 128), maxPixels: max}, ctx, nil
+	change := hostwake.New()
+	q.SetHostWake(change.Wake())
+	if picture != nil {
+		picture.SetHostWake(change.Wake())
+	}
+	if preview != nil {
+		preview.SetHostWake(change.Wake())
+	}
+	return &Session{stream: q, change: change, picture: picture, preview: preview, cancel: cancel, status: Connecting, opt: opt, commands: make(chan InputEvent, 128), maxPixels: max}, ctx, nil
 }
+
+// OnChange registers the callback for coalesced host-visible updates. Nil unregisters it.
+// Registration schedules an initial call. Callbacks run serially and may
+// re-enter Session methods. Unregistration does not wait for an in-flight call.
+func (s *Session) OnChange(fn func()) { s.change.OnChange(fn) }
+
 func NewClient(capacity, max int, trusted bool, opt Options) (*Session, error) {
 	return newClient(capacity, max, trusted, opt, clientExact)
 }
@@ -253,6 +270,7 @@ func newClient(capacity, max int, trusted bool, opt Options, mode clientMode) (*
 		s.client = c
 		s.status = Ready
 		s.mu.Unlock()
+		hostwake.Signal(s.change.Wake())
 		go s.commandLoop(ctx, c)
 		if c.Features().Has(native.FeatureClipboard) {
 			go s.clipboardLoop(ctx, c)
@@ -284,7 +302,7 @@ func NewServer(capacity, max, w, h int, trusted bool, opt Options) (*Session, er
 	for i := 3; i < len(b.Pix); i += 4 {
 		b.Pix[i] = 255
 	}
-	src := newSource(b)
+	src := newSource(b, s.change.Wake())
 	s.source = src
 	s.status = Ready
 	var provider desktop.Source = src
@@ -302,6 +320,7 @@ func NewServer(capacity, max, w, h int, trusted bool, opt Options) (*Session, er
 	return s, nil
 }
 func (s *Session) finish(e error) {
+	defer s.change.Finish()
 	s.mu.Lock()
 	if s.status != Closed && s.status != Failed {
 		if e != nil && !errors.Is(e, io.EOF) && !errors.Is(e, context.Canceled) && !errors.Is(e, native.ErrClosed) {
@@ -329,6 +348,7 @@ func (s *Session) finish(e error) {
 	}
 }
 func (s *Session) Close() {
+	s.change.Close()
 	s.mu.Lock()
 	s.status = Closed
 	s.frameInfo = FrameInfo{}
@@ -401,6 +421,7 @@ func (s *Session) commandLoop(ctx context.Context, c *native.Client) {
 			s.mu.Lock()
 			s.commandBytes -= ev.size()
 			s.mu.Unlock()
+			hostwake.Signal(s.change.Wake())
 			var e error
 			switch ev.Kind {
 			case PhysicalKey:
@@ -432,6 +453,10 @@ const maxOperationErrors = 32
 func (s *Session) recordOperationError(err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.status != Ready {
+		return
+	}
+	hostwake.Signal(s.change.Wake())
 	if len(s.operationErrors) == maxOperationErrors {
 		copy(s.operationErrors, s.operationErrors[1:])
 		s.operationErrors[maxOperationErrors-1] = err
@@ -634,6 +659,7 @@ func (s *Session) clipboardLoop(ctx context.Context, c *native.Client) {
 			s.mu.Lock()
 			if s.status == Ready {
 				s.clipboard = v
+				hostwake.Signal(s.change.Wake())
 			}
 			s.mu.Unlock()
 		}
@@ -661,6 +687,7 @@ func (s *Session) cursorLoop(ctx context.Context, c *native.Client) {
 			if s.status == Ready {
 				s.cursor = v
 				s.cursorReady = true
+				hostwake.Signal(s.change.Wake())
 			}
 			s.mu.Unlock()
 		}

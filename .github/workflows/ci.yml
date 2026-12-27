@@ -76,7 +76,7 @@ jobs:
       - shell: bash
         run: |
           if [ "$GOOS" = js ]; then
-            go build -o /tmp/go-desktop-browser.wasm ./cmd/go-desktop-browser
+            bash scripts/build-web.sh /tmp/go-desktop-web
           elif [ "$GOOS" = wasip1 ]; then
             go build -buildmode=c-shared -o /tmp/go-desktop-wasi.wasm ./cmd/go-desktop-wasi
           else

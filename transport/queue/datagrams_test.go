@@ -54,3 +54,33 @@ func TestDatagramsBoundariesAndExpiry(t *testing.T) {
 		}
 	})
 }
+
+func TestDatagramHostWakeOnlyForProtocolTraffic(t *testing.T) {
+	d, err := NewDatagrams(512)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	wake := make(chan struct{}, 1)
+	d.SetHostWake(wake)
+	p := []byte{42}
+	if _, err := d.Feed(p); err != nil {
+		t.Fatal(err)
+	}
+	assertHostWake(t, wake, false)
+	if _, err := d.Receive(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	assertHostWake(t, wake, true)
+	if d.StateSnapshot().InputFree != 512 {
+		t.Fatal("receive did not free feed space")
+	}
+	if !d.TrySend(p) {
+		t.Fatal("send did not admit packet")
+	}
+	assertHostWake(t, wake, true)
+	if n, err := d.Drain(p); n != 1 || err != nil {
+		t.Fatal(n, err)
+	}
+	assertHostWake(t, wake, false)
+}

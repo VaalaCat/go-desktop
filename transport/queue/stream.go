@@ -8,6 +8,8 @@ import (
 	"errors"
 	"io"
 	"sync"
+
+	"github.com/VaalaCat/go-desktop/internal/hostwake"
 )
 
 var ErrFull = errors.New("queue: backpressure, retry unaccepted bytes")
@@ -54,6 +56,7 @@ type Stream struct {
 	in, out            ring
 	inputEnded, closed bool
 	changed            chan struct{}
+	hostWake           chan<- struct{}
 }
 
 func New(capacity int) (*Stream, error) {
@@ -64,6 +67,14 @@ func New(capacity int) (*Stream, error) {
 		return nil, errors.New("queue: invalid capacity")
 	}
 	return &Stream{in: ring{buf: make([]byte, capacity)}, out: ring{buf: make([]byte, capacity)}}, nil
+}
+
+// SetHostWake sets the nonblocking notification for protocol-side reads and writes.
+// The receiver must leave the channel open while it is attached.
+func (s *Stream) SetHostWake(wake chan<- struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.hostWake = wake
 }
 
 // Allocate a waiter only for a blocked Go reader/writer or an actual host
@@ -140,6 +151,7 @@ func (s *Stream) Read(p []byte) (int, error) {
 		}
 		if n := s.in.read(p); n > 0 {
 			s.notify()
+			hostwake.Signal(s.hostWake)
 			s.mu.Unlock()
 			return n, nil
 		}
@@ -167,6 +179,7 @@ func (s *Stream) Write(p []byte) (int, error) {
 		if n > 0 {
 			written += n
 			s.notify()
+			hostwake.Signal(s.hostWake)
 			s.mu.Unlock()
 			continue
 		}

@@ -7,6 +7,7 @@ import (
 	"io"
 
 	"github.com/VaalaCat/go-desktop/desktop"
+	"github.com/VaalaCat/go-desktop/internal/hostwake"
 	"github.com/VaalaCat/go-desktop/protocol/rfb/internal/wire"
 )
 
@@ -213,6 +214,7 @@ func (c *Client) readCursor(enc int32, x, y, w, h int) error {
 // signalCursorChanged wakes readers while cursorMu is held.
 func (c *Client) signalCursorChanged() {
 	c.cursorReceived = true
+	hostwake.Signal(c.metadataWake)
 	if c.cursorChanged != nil {
 		close(c.cursorChanged)
 		c.cursorChanged = make(chan struct{})

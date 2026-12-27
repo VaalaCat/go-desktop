@@ -16,14 +16,19 @@ import (
 	"sync"
 	"time"
 
+	godesktop "github.com/VaalaCat/go-desktop"
 	"github.com/VaalaCat/go-desktop/protocol/rfb"
 	"github.com/VaalaCat/go-desktop/transport/websocket"
 )
 
 type desktopInfo struct {
 	Mode             string `json:"mode"`
+	Protocol         string `json:"protocol"`
 	ViewOnly         bool   `json:"view_only"`
 	PasswordRequired bool   `json:"password_required"`
+	AuthPath         string `json:"auth_path"`
+	SessionPath      string `json:"session_path"`
+	PreviewPath      string `json:"preview_path"`
 	WSPath           string `json:"ws_path"`
 	VNCPort          int    `json:"vnc_port"`
 	RDPPort          int    `json:"rdp_port"`
@@ -32,7 +37,7 @@ type desktopInfo struct {
 }
 
 // serveWeb 运行桌面 Web 页面、服务信息和 VNC WebSocket。
-func serveWeb(parent context.Context, listener net.Listener, tlsConfig *tls.Config, vnc *rfb.Server, info desktopInfo, webDir string) error {
+func serveWeb(parent context.Context, listener net.Listener, tlsConfig *tls.Config, vnc *rfb.Server, sess *godesktop.Session, info desktopInfo, webDir, password string, fps float64) error {
 	// 1. 挂载 Web 资源和服务信息。
 	ctx, cancel := context.WithCancel(parent)
 	mux := http.NewServeMux()
@@ -45,8 +50,8 @@ func serveWeb(parent context.Context, listener net.Listener, tlsConfig *tls.Conf
 	// 2. 跟踪不再由 HTTP 服务持有的升级连接。
 	var webViewers sync.WaitGroup
 	var viewersMu sync.Mutex
-	if vnc != nil {
-		mux.HandleFunc("GET "+info.WSPath, func(w http.ResponseWriter, r *http.Request) {
+	trackWebSocket := func(handle http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
 			viewersMu.Lock()
 			if ctx.Err() != nil {
 				viewersMu.Unlock()
@@ -56,21 +61,34 @@ func serveWeb(parent context.Context, listener net.Listener, tlsConfig *tls.Conf
 			webViewers.Add(1)
 			viewersMu.Unlock()
 			defer webViewers.Done()
-			if origin := r.Header.Get("Origin"); origin != "" {
-				scheme := "http"
-				if r.TLS != nil {
-					scheme = "https"
-				}
-				if u, err := url.Parse(origin); err != nil || u.Scheme != scheme {
-					http.Error(w, "WebSocket origin does not match this server", http.StatusForbidden)
-					return
-				}
+			if !sameOrigin(r) {
+				http.Error(w, "WebSocket origin does not match this server", http.StatusForbidden)
+				return
+			}
+			handle(w, r)
+		}
+	}
+	if info.WSPath != "" {
+		mux.HandleFunc("GET "+info.WSPath, trackWebSocket(func(w http.ResponseWriter, r *http.Request) {
+			if vnc == nil {
+				http.Error(w, "VNC WebSocket is disabled; configure --vnc-password", http.StatusServiceUnavailable)
+				return
 			}
 			conn, err := websocket.Accept(ctx, w, r, nil)
 			if err == nil {
 				_ = vnc.ServeConn(ctx, conn)
 			}
-		})
+		}))
+	}
+	var auth *webAuth
+	if info.PasswordRequired {
+		auth = newWebAuth(password)
+		mux.HandleFunc("POST "+info.AuthPath, auth.login)
+	}
+	if info.SessionPath != "" {
+		native := newWebDesktop(ctx, sess, auth, info.ViewOnly, info.Mode == "synthetic", fps)
+		mux.HandleFunc("GET "+info.SessionPath, trackWebSocket(native.serveSession))
+		mux.HandleFunc("GET "+info.PreviewPath, trackWebSocket(native.servePreview))
 	}
 	defer func() {
 		viewersMu.Lock()
@@ -93,6 +111,19 @@ func serveWeb(parent context.Context, listener net.Listener, tlsConfig *tls.Conf
 	return nil
 }
 
+func sameOrigin(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	u, err := url.Parse(origin)
+	return err == nil && u.Scheme == scheme && strings.EqualFold(u.Host, r.Host)
+}
+
 func webFiles(webDir string) http.Handler {
 	if webDir != "" {
 		return http.FileServer(http.Dir(webDir))
@@ -102,7 +133,7 @@ func webFiles(webDir string) http.Handler {
 		mux := http.NewServeMux()
 		mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			io.WriteString(w, `<!doctype html><html lang="en"><meta charset="utf-8"><title>go-desktop</title><h1>go-desktop</h1><p>This binary does not include the Web viewer. Set <code>--web-dir</code> to a viewer directory or run <code>scripts/build-release.sh</code> to build a single binary with the viewer embedded.</p></html>`)
+			io.WriteString(w, `<!doctype html><html lang="en"><meta charset="utf-8"><title>go-desktop</title><h1>go-desktop</h1><p>This binary does not include the Web viewer. Run <code>bash scripts/build-web.sh</code> and start the server with <code>--web-dir dist/web</code>, or run <code>bash scripts/build-release.sh</code> for a single binary with the viewer embedded.</p></html>`)
 		})
 		return mux
 	}

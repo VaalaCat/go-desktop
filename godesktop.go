@@ -19,6 +19,7 @@ import (
 	"github.com/VaalaCat/go-desktop/desktop"
 	"github.com/VaalaCat/go-desktop/desktop/engine"
 	"github.com/VaalaCat/go-desktop/frame"
+	"github.com/VaalaCat/go-desktop/internal/errcode"
 	"github.com/VaalaCat/go-desktop/internal/nativebackend"
 )
 
@@ -661,8 +662,8 @@ func (s *Session) Cursor(ctx context.Context) (desktop.Cursor, error) {
 	return c, err
 }
 
-var ErrPermission = errors.New("go-desktop: operation requires explicit session opt-in")
-var ErrInvalidInput = errors.New("go-desktop: invalid input")
+var ErrPermission = errcode.New("permission-denied", "go-desktop: operation requires explicit session opt-in")
+var ErrInvalidInput = errcode.New("invalid-argument", "go-desktop: invalid input")
 
 func (s *Session) releaseLocked(ctx context.Context) error {
 	if r, ok := s.view.(desktop.InputResetter); ok {

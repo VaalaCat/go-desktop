@@ -3,8 +3,8 @@ module github.com/VaalaCat/go-desktop/codec/h264/hwcodec
 go 1.27.1
 
 require (
-	github.com/VaalaCat/go-desktop v0.1.0
-	github.com/VaalaCat/go-desktop/codec/video/hwcodec v0.1.0
+	github.com/VaalaCat/go-desktop v0.2.0
+	github.com/VaalaCat/go-desktop/codec/video/hwcodec v0.2.0
 	github.com/ebitengine/purego v0.11.3
 	github.com/go-macos/objc v0.13.0
 	github.com/shibukawa/hwmediacodec v0.6.0

@@ -117,13 +117,14 @@ original unmodified path. The current scaling path is CPU bilinear; it
 reads source rows directly, only materializes the output, and shares the
 immutable scaled buffer among matching views with a bounded cache.
 
-Native VNC/Session CLI: `--output-width 320 --output-height 240`.
-The RDP server accepts the same flags. Choose fixed output dimensions or
-`--allow-resize` (which permits physical mode changes); the CLI rejects using
-both. Fixed output scaling requires a CPU-capable path, not a strict
-native-surface video mode. With `native-stdio --protocol session --video auto` and no fixed dimensions,
-the peer can call `SetOutputSize(ctx, percent, maxSize)` without changing the
-remote display. For embedding, use `s.AttachScaledViewport(allowInput)`. The
+For a fixed transmitted size over `native-stdio`, pass `--output-width 320
+--output-height 240`. Fixed output scaling requires a CPU-capable path and
+cannot be combined with `--allow-resize`, which permits physical mode changes.
+For dynamic scaling, the built-in Native Session Web viewer can set its
+transmitted size without changing the remote display. See the
+[browser SDK guide](../../web/README.md#what-the-browser-client-can-negotiate).
+With `native-stdio --protocol session --video auto` and no fixed dimensions,
+the peer can also call `SetOutputSize(ctx, percent, maxSize)`. For embedding, use `s.AttachScaledViewport(allowInput)`. The
 view starts unscaled, follows display changes and fills its output without
 bars. Use 100 percent and zero bounds for the original size. The CPU pixel
 path still supports adaptive video when an encoder is available.

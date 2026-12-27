@@ -72,11 +72,12 @@ stale geometry, including a same-sized source replacement. Use
 `SendTouch`/`SendPen` shares its existing bounded ordered input queue;
 never discard a rejected transition on queue backpressure, and don't replay
 blindly after an unknown result. Browser/WASM consumers use `nativeDigitizer`,
-`sendTouchFrame` and `sendPenEvent` (typed in `go-desktop.d.ts`). The
-default Canvas viewer negotiates and forwards true digitizer events when
-Native Session input is enabled; mouse compatibility is a separate explicit
-viewer mode. View-only mode does not send pointer events. See the [browser viewer](../../examples/browser/README.md) for configuration
-and limitations.
+`sendTouchFrame` and `sendPenEvent` (typed in [go-desktop.d.ts](../../web/go-desktop.d.ts)).
+The Web viewer can forward true digitizer events when Native Session input is
+enabled and the peer supports them; mouse compatibility is a separate explicit
+mode. A custom UI can use [`bindDesktopInput`](../../web/input.d.ts) to bind a
+touch surface. View-only mode does not send pointer events. See the
+[browser SDK guide](../../web/README.md) for configuration and limitations.
 
 ## Backends
 

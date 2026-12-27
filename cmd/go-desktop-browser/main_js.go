@@ -7,6 +7,7 @@ import (
 	"errors"
 	"github.com/VaalaCat/go-desktop/desktop"
 	"github.com/VaalaCat/go-desktop/protocol/rfb/host"
+	native "github.com/VaalaCat/go-desktop/protocol/session"
 	"github.com/VaalaCat/go-desktop/transport/queue"
 	"image"
 	"math"
@@ -15,6 +16,7 @@ import (
 )
 
 type browserSession interface {
+	OnChange(func())
 	Close()
 	Feed([]byte) (int, error)
 	Drain([]byte) int
@@ -31,8 +33,9 @@ type browserSession interface {
 	PublishClipboard(string) error
 }
 type handle struct {
-	s   browserSession
-	buf []byte
+	s                browserSession
+	buf              []byte
+	onChangeRevision uint64
 }
 
 var handles = map[int]*handle{}
@@ -48,7 +51,7 @@ func get(args []js.Value) (*handle, bool) {
 }
 func bind(obj js.Value, name string, n int, fn func([]js.Value) any) {
 	f := js.FuncOf(func(_ js.Value, args []js.Value) any {
-		if len(args) != n {
+		if n >= 0 && len(args) != n {
 			return -1
 		}
 		return fn(args)
@@ -93,6 +96,28 @@ func inputResult(err error) int {
 	}
 	return -2
 }
+func hostError(err error) any {
+	if err == nil {
+		return nil
+	}
+	details := native.DescribeError(err)
+	return map[string]any{"code": details.Code, "message": details.Message}
+}
+
+func jsError(err error) js.Value {
+	details := native.DescribeError(err)
+	value := js.Global().Get("Error").New(details.Message)
+	value.Set("code", details.Code)
+	return value
+}
+
+// reportOnChangeError 将回调抛出的值交给宿主控制台。
+func reportOnChangeError(thrown js.Value) {
+	// 宿主也可以覆盖 console.error。
+	defer func() { _ = recover() }()
+	js.Global().Get("console").Call("error", "GoDesktop: onChange callback threw", thrown)
+}
+
 func main() {
 	obj := js.Global().Get("Object").New()
 	obj.Set("abiVersion", 1)
@@ -122,17 +147,49 @@ func main() {
 		delete(handles, a[0].Int())
 		return 0
 	})
+	bind(obj, "onChange", 2, func(a []js.Value) any {
+		h, ok := get(a)
+		if !ok {
+			return -1
+		}
+		fn := a[1]
+		switch fn.Type() {
+		case js.TypeNull, js.TypeUndefined:
+			h.onChangeRevision++
+			h.s.OnChange(nil)
+		case js.TypeFunction:
+			h.onChangeRevision++
+			revision := h.onChangeRevision
+			h.s.OnChange(func() {
+				defer func() {
+					failure := recover()
+					if failure == nil {
+						return
+					}
+					err, ok := failure.(js.Error)
+					if !ok {
+						panic(failure)
+					}
+					// 回调可以重入 onChange；只注销本次抛错的注册。
+					if h.onChangeRevision == revision {
+						h.s.OnChange(nil)
+					}
+					reportOnChangeError(err.Value)
+				}()
+				fn.Invoke()
+			})
+		default:
+			return -1
+		}
+		return 0
+	})
 	bind(obj, "status", 1, func(a []js.Value) any {
 		h, ok := get(a)
 		if !ok {
 			return nil
 		}
 		st, q, e := h.s.State()
-		msg := ""
-		if e != nil {
-			msg = e.Error()
-		}
-		return map[string]any{"status": int(st), "inputFree": q.InputFree, "outputReady": q.OutputReady, "error": msg}
+		return map[string]any{"status": int(st), "inputFree": q.InputFree, "outputReady": q.OutputReady, "error": hostError(e)}
 	})
 	bind(obj, "feed", 2, func(a []js.Value) any {
 		h, ok := get(a)
@@ -167,7 +224,7 @@ func main() {
 			return nil
 		}
 		f := h.s.FrameInfo()
-		return map[string]any{"width": f.Width, "height": f.Height, "stride": f.Stride, "sequence": float64(f.Sequence)}
+		return map[string]any{"width": f.Width, "height": f.Height, "stride": f.Stride, "sequence": float64(f.Sequence), "encoding": f.Encoding}
 	})
 	bind(obj, "copyFrame", 2, func(a []js.Value) any {
 		h, ok := get(a)
@@ -283,5 +340,8 @@ func main() {
 	bindMetadata(obj)
 	bindNative(obj)
 	js.Global().Set("GoDesktop", obj)
+	if ready := js.Global().Get("__goDesktopReady"); ready.Type() == js.TypeFunction {
+		ready.Invoke()
+	}
 	select {}
 }

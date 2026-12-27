@@ -25,10 +25,13 @@ func (s *nativeWASISession) State() (host.Status, queue.State, error) {
 	v, q, e := s.Session.State()
 	return host.Status(v), q, e
 }
-func (s *nativeWASISession) FrameInfo() host.FrameInfo { return host.FrameInfo(s.Session.FrameInfo()) }
+func (s *nativeWASISession) FrameInfo() host.FrameInfo {
+	f := s.Session.FrameInfo()
+	return host.FrameInfo{Width: f.Width, Height: f.Height, Stride: f.Stride, Sequence: f.Sequence}
+}
 func (s *nativeWASISession) CopyFrame(b []byte) (host.FrameInfo, error) {
 	v, e := s.Session.CopyFrame(b)
-	return host.FrameInfo(v), e
+	return host.FrameInfo{Width: v.Width, Height: v.Height, Stride: v.Stride, Sequence: v.Sequence}, e
 }
 func (s *nativeWASISession) NextInput() (desktop.Event, bool) {
 	v, ok := s.Session.NextInput()

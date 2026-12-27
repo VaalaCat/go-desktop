@@ -126,7 +126,13 @@ and [virtual.go](../../protocol/session/virtual.go) for the authoritative API.
 ## Foreign-language bindings
 
 The v1 WASI ABI uses `gd_` exports; see [abi.h](../../examples/wasi/abi.h).
-JS exposes `GoDesktop`; see [go-desktop.d.ts](../../examples/browser/go-desktop.d.ts).
+JS exposes `GoDesktop`; see [go-desktop.d.ts](../../web/go-desktop.d.ts).
+Browser hosts register `onChange(handle, callback)` to schedule a pump for
+coalesced updates; pass `null` to unregister. Go embedders using
+[`host.Session`](../../protocol/session/host/session.go) have the equivalent
+`OnChange(func())`, which schedules an initial notification. These are local
+host callbacks, not new wire messages. See the [browser SDK](../../web/README.md)
+for its client-only WASM API.
 The optional [Protobuf schemas](../../idl/schema/godesktop/v1) describe domain
 metadata; they are not the core message framing.
 

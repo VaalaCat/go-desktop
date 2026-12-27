@@ -4,12 +4,13 @@ package main
 
 import (
 	"context"
-	"errors"
+	"fmt"
 	"image"
 	"runtime"
 	"syscall/js"
 	"time"
 
+	godesktop "github.com/VaalaCat/go-desktop"
 	native "github.com/VaalaCat/go-desktop/protocol/session"
 	host "github.com/VaalaCat/go-desktop/protocol/session/host"
 )
@@ -109,10 +110,7 @@ func bindExtensionsNative(obj js.Value) {
 		if !ok {
 			return nil
 		}
-		if err := s.TakeOperationError(); err != nil {
-			return err.Error()
-		}
-		return nil
+		return hostError(s.TakeOperationError())
 	})
 	bindDisplayOperations(obj)
 	bind(obj, "nativeExtensionFeatures", 1, func(a []js.Value) any {
@@ -156,14 +154,14 @@ func bindExtensionsNative(obj js.Value) {
 	})
 }
 
-var errDisplayArguments = errors.New("invalid desktop operation arguments")
+var errDisplayArguments = fmt.Errorf("invalid desktop operation arguments: %w", godesktop.ErrInvalidInput)
 
 // bindDisplayOperation returns before the RPC so JS can continue pumping bytes.
 func bindDisplayOperation(obj js.Value, name string, n int, run func(*nativeBrowserSession, []js.Value) (any, error)) {
-	bind(obj, name, n, func(a []js.Value) any {
+	bind(obj, name, -1, func(a []js.Value) any {
 		s, ok := nativeGet(a)
-		if !ok {
-			return js.Global().Get("Promise").Call("reject", js.Global().Get("Error").New(errDisplayArguments.Error()))
+		if !ok || len(a) != n {
+			return js.Global().Get("Promise").Call("reject", jsError(errDisplayArguments))
 		}
 		// Register the order in the JS callback, before either RPC goroutine
 		// can run. A burst of output-size changes ends with the last call.
@@ -179,7 +177,7 @@ func bindDisplayOperation(obj js.Value, name string, n int, run func(*nativeBrow
 				}
 				value, err := run(s, a)
 				if err != nil {
-					reject.Invoke(js.Global().Get("Error").New(err.Error()))
+					reject.Invoke(jsError(err))
 					return
 				}
 				if value == nil {

@@ -32,7 +32,7 @@ type serveOptions struct {
 	protocol, http, vncListen, rdpListen                   string
 	password, vncPassword, rdpPassword, username           string
 	tlsCert, tlsKey, webDir, backend, display, rdpSecurity string
-	synthetic, viewOnly                                    bool
+	synthetic, viewOnly, explicitVNCPassword               bool
 	width, height                                          int
 	fps                                                    float64
 }
@@ -45,7 +45,8 @@ func newServeCommand() *cobra.Command {
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			// 1. 仅当协议没有显式密码参数时，使用通用密码。
-			if !cmd.Flags().Changed("vnc-password") {
+			opt.explicitVNCPassword = cmd.Flags().Changed("vnc-password")
+			if !opt.explicitVNCPassword {
 				opt.vncPassword = opt.password
 			}
 			if !cmd.Flags().Changed("rdp-password") {
@@ -89,13 +90,17 @@ func serveDesktop(parent context.Context, opt serveOptions, stdout io.Writer) er
 	default:
 		return errors.New("--protocol must be all, vnc (rfb), or rdp")
 	}
+	nativeWeb := opt.protocol == "all" && opt.http != ""
 	serveVNC := opt.protocol != "rdp" && (opt.vncListen != "" || opt.http != "")
 	if !serveVNC && opt.rdpListen == "" {
 		return errors.New("enable at least one listener for a desktop protocol: Web VNC, TCP VNC, or TCP RDP")
 	}
 	if serveVNC && opt.vncPassword != "" {
 		if err := corecli.ValidateVNCPassword(opt.vncPassword); err != nil {
-			return fmt.Errorf("VNC/Web: %w; use --vnc-password to override --password", err)
+			if !nativeWeb || opt.vncListen != "" || opt.explicitVNCPassword {
+				return fmt.Errorf("VNC: %w; use --vnc-password to override --password", err)
+			}
+			serveVNC = false
 		}
 	}
 	if (opt.tlsCert == "") != (opt.tlsKey == "") {
@@ -135,6 +140,24 @@ func serveDesktop(parent context.Context, opt serveOptions, stdout io.Writer) er
 	lan := lanIPv4()
 	var certificate tls.Certificate
 	info := desktopInfo{Mode: "native", ViewOnly: opt.viewOnly}
+	var webPassword string
+	switch opt.protocol {
+	case "all":
+		info.Protocol, info.WSPath = "native", "/vnc"
+		info.AuthPath, info.SessionPath, info.PreviewPath = "/api/auth", "/session", "/session/preview"
+		webPassword = opt.password
+		if webPassword == "" {
+			webPassword = opt.vncPassword
+		}
+	case "vnc", "rfb":
+		info.Protocol, info.WSPath, webPassword = "rfb", "/vnc", opt.vncPassword
+	case "rdp":
+		info.Protocol = "rdp"
+	}
+	info.PasswordRequired = webPassword != ""
+	if info.PasswordRequired {
+		info.AuthPath = "/api/auth"
+	}
 	if opt.tlsCert != "" || rdpListener != nil {
 		host, _, _ := net.SplitHostPort(opt.rdpListen)
 		if ip := net.ParseIP(host); host == "" || ip.IsUnspecified() {
@@ -162,6 +185,9 @@ func serveDesktop(parent context.Context, opt serveOptions, stdout io.Writer) er
 	}
 	if !opt.viewOnly {
 		openOptions = append(openOptions, godesktop.WithInput(), godesktop.WithClipboard())
+		if !opt.synthetic {
+			openOptions = append(openOptions, godesktop.WithResize())
+		}
 	}
 	var sess *godesktop.Session
 	var rdpServer *rdpcli.DesktopServer
@@ -201,8 +227,6 @@ func serveDesktop(parent context.Context, opt serveOptions, stdout io.Writer) er
 			return err
 		}
 		defer view.Close()
-		info.WSPath = "/vnc"
-		info.PasswordRequired = opt.vncPassword != ""
 		vncServer = newDesktopVNCServer(view, info.Mode, opt.vncPassword, opt.viewOnly)
 	}
 	if vncListener != nil {
@@ -236,12 +260,22 @@ func serveDesktop(parent context.Context, opt serveOptions, stdout io.Writer) er
 	if rdpListener != nil {
 		fmt.Fprintln(&summary, "RDP certificate:", info.RDPFingerprint)
 	}
-	if (!serveVNC || !info.PasswordRequired) && (rdpListener == nil || opt.rdpPassword == "") {
+	if nativeWeb && !serveVNC {
+		fmt.Fprintln(&summary, "VNC WebSocket disabled: set --vnc-password to enable VNC with a separate password")
+	}
+	switch {
+	case (!serveVNC || opt.vncPassword == "") && (!nativeWeb || webPassword == "") && (rdpListener == nil || opt.rdpPassword == ""):
 		fmt.Fprintln(&summary, "Auth: none (pass --password to require authentication)")
-	} else if serveVNC && !info.PasswordRequired {
-		fmt.Fprintln(&summary, "VNC/Web auth: none (pass --vnc-password to require authentication)")
-	} else if rdpListener != nil && opt.rdpPassword == "" {
-		fmt.Fprintln(&summary, "RDP auth: none (pass --rdp-password to require authentication)")
+	default:
+		if serveVNC && opt.vncPassword == "" {
+			fmt.Fprintln(&summary, "VNC auth: none (pass --vnc-password to require authentication)")
+		}
+		if nativeWeb && webPassword == "" {
+			fmt.Fprintln(&summary, "Web auth: none (pass --password to require authentication)")
+		}
+		if rdpListener != nil && opt.rdpPassword == "" {
+			fmt.Fprintln(&summary, "RDP auth: none (pass --rdp-password to require authentication)")
+		}
 	}
 	if _, err := io.WriteString(stdout, summary.String()); err != nil {
 		return err
@@ -269,7 +303,9 @@ func serveDesktop(parent context.Context, opt serveOptions, stdout io.Writer) er
 		})
 	}
 	if webListener != nil {
-		tasks.Go(func() { finished <- serveWeb(ctx, webListener, webTLS, vncServer, info, opt.webDir) })
+		tasks.Go(func() {
+			finished <- serveWeb(ctx, webListener, webTLS, vncServer, sess, info, opt.webDir, webPassword, opt.fps)
+		})
 	}
 	if vncListener != nil {
 		tasks.Go(func() { finished <- serveTCPVNC(ctx, vncListener, vncServer) })

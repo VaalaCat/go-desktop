@@ -29,6 +29,13 @@ separate explicit host policies. The initial native wire identifier is GDS1.
 See the [Session wire reference](../reference/session.md) for message framing
 and extension authorization.
 
+The built-in Web client uses Native Session by default. `GET /api/info`
+advertises `/session` and the optional `/session/preview` lane. A protected
+server authenticates Web clients through `POST /api/auth` before accepting
+those sockets. Native Session also remains available over caller-owned stdio.
+For a standard VNC peer, use TCP VNC or the `/vnc` WebSocket; RDP uses its own
+TCP/TLS listener. `--protocol vnc` selects RFB in the built-in page.
+
 ## Standard compatibility
 
 Read [keyboard and text input](../reference/INPUT.md), [desktop size](../reference/RFB-DESKTOP-SIZE.md)
@@ -40,10 +47,13 @@ renderer.
 
 ## Foreign hosts
 
-The caller owns transport, rendering, lifecycle and trust. Browser WASM
-receives CPU pixels/encoded samples and can use the optional WebCodecs
-adapter. WASI and Rust hosts expose bounded feed/drain/step operations;
-respect partial consumption and do not retain guest linear-memory pointers.
+The [browser SDK](../../web/README.md) includes a Web Component,
+Worker-based Native Session rendering, and an injectable `DesktopTransport`
+for applications that already own their connections. Low-level browser hosts
+can register `onChange(handle, callback)` to schedule a feed/drain pump and
+renderer updates without polling. WASI and Rust hosts expose bounded
+feed/drain/step operations; respect partial consumption and do not retain
+guest linear-memory pointers.
 Native GPU handles cannot be serialized across arbitrary WASM or network
 boundaries. Native renderers can instead use the Go native surface contract.
 

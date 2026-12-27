@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 
+	"github.com/VaalaCat/go-desktop/internal/hostwake"
 	"github.com/VaalaCat/go-desktop/media"
 
 	native "github.com/VaalaCat/go-desktop/protocol/session"
@@ -68,6 +69,7 @@ func (s *Session) visualLoop(ctx context.Context, c *native.Client) {
 			s.frameInfo = info(v.Frame)
 		}
 		s.mu.Unlock()
+		hostwake.Signal(s.change.Wake())
 		select {
 		case <-ctx.Done():
 			return

@@ -3,17 +3,17 @@ module github.com/VaalaCat/go-desktop/cmd/go-desktop
 go 1.27.4
 
 require (
-	github.com/VaalaCat/go-desktop v0.1.0
-	github.com/VaalaCat/go-desktop/codec/h264/hwcodec v0.1.0
-	github.com/VaalaCat/go-desktop/codec/video/hwcodec v0.1.0
-	github.com/VaalaCat/go-desktop/protocol/rdp v0.1.0
+	github.com/VaalaCat/go-desktop v0.2.0
+	github.com/VaalaCat/go-desktop/codec/h264/hwcodec v0.2.0
+	github.com/VaalaCat/go-desktop/codec/video/hwcodec v0.2.0
+	github.com/VaalaCat/go-desktop/protocol/rdp v0.2.0
+	github.com/coder/websocket v1.8.17
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/pflag v1.0.9
 )
 
 require (
 	github.com/aiwaki/makc v0.4.0 // indirect
-	github.com/coder/websocket v1.8.17 // indirect
 	github.com/ebitengine/purego v0.11.3 // indirect
 	github.com/gen2brain/rdp v0.1.2 // indirect
 	github.com/go-macos/objc v0.13.0 // indirect

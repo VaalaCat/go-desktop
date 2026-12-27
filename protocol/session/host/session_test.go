@@ -480,7 +480,11 @@ func TestHostMetadataReadRefusal(t *testing.T) {
 				st, _, _ := client.State()
 				return refused != nil || st == Closed || st == Failed
 			})
-			if !errors.Is(refused, native.ErrUnsupported) || client.TakeOperationError() != nil {
+			want := native.ErrUnsupported
+			if !tc.clipboard {
+				want = desktop.ErrCursorUnavailable
+			}
+			if !errors.Is(refused, want) || client.TakeOperationError() != nil {
 				t.Fatal("expected one recoverable read failure", refused)
 			}
 			pumpHost(t, peer, client, func() bool { return client.FrameInfo().Sequence == 1 })
@@ -566,4 +570,154 @@ func TestHostPendingPictureTermination(t *testing.T) {
 			})
 		}
 	}
+}
+
+// onChangePump moves wire data only when a host callback says there is work.
+func onChangePump(t *testing.T, a, b *Session) func(string, func() bool) {
+	t.Helper()
+	wake := make(chan struct{}, 1)
+	notify := func() {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
+	}
+	a.OnChange(notify)
+	b.OnChange(notify)
+	var ab, ba []byte
+	transfer := func(from, to *Session, pending *[]byte) bool {
+		if len(*pending) == 0 {
+			var tmp [113]byte
+			*pending = append((*pending)[:0], tmp[:from.Drain(tmp[:])]...)
+		}
+		if len(*pending) == 0 {
+			return false
+		}
+		n, err := to.Feed(*pending)
+		if err != nil && !errors.Is(err, queue.ErrFull) {
+			t.Fatal(err)
+		}
+		*pending = (*pending)[n:]
+		return n != 0
+	}
+	return func(label string, ready func() bool) {
+		t.Helper()
+		timer := time.NewTimer(time.Second)
+		defer timer.Stop()
+		for !ready() {
+			forward, backward := transfer(a, b, &ab), transfer(b, a, &ba)
+			if !forward && !backward {
+				select {
+				case <-wake:
+				case <-timer.C:
+					t.Fatalf("no notification for %s", label)
+				}
+			}
+		}
+	}
+}
+
+func TestOnChangeDeliversVisualMetadataInputAndExtension(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		opt := Options{Cursor: true, Clipboard: true, Input: true, Files: true, AllowJPEG: true}
+		opt.FileClipboard = native.NewFileClipboard(native.FileClipboardOptions{AllowDownload: true})
+		server, err := NewServer(43, 0, 48, 36, true, opt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer server.Close()
+		client, err := NewHybridClient(67, 0, true, opt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		until := onChangePump(t, server, client)
+		until("ready and visual", func() bool { st, _, _ := client.State(); _, ok := client.VisualInfo(); return st == Ready && ok })
+		first, err := client.TakeVisual()
+		if err != nil || first.Mode != native.VisualLossless {
+			t.Fatal(first.Mode, err)
+		}
+		if err := server.PublishCursor([]byte{255, 0, 0, 255}, 1, 1, 7, 8, 0, 0, true); err != nil {
+			t.Fatal(err)
+		}
+		until("independent cursor", func() bool { cur, ok := client.Cursor(); return ok && cur.Visible && cur.Position == image.Pt(7, 8) })
+		if err := server.PublishClipboard("metadata without pixels"); err != nil {
+			t.Fatal(err)
+		}
+		until("clipboard", func() bool {
+			clip, ok := client.Clipboard()
+			return ok && clip.Content.Text == "metadata without pixels"
+		})
+		if client.FrameInfo().Sequence != first.Sequence() {
+			t.Fatal("metadata caused a new picture")
+		}
+		if err := client.SendInput(desktop.Event{Kind: desktop.Key, Keysym: 98, Down: true}); err != nil {
+			t.Fatal(err)
+		}
+		until("server input", func() bool { ev, ok := server.NextInput(); return ok && ev.Keysym == 98 && ev.Down })
+		if err := client.BeginExtension(ExtensionRequest{Operation: "file-read", Generation: 42, Length: 8}, nil); err != nil {
+			t.Fatal(err)
+		}
+		var result ExtensionResult
+		until("extension", func() bool { var err error; result, err = client.TakeExtension(); return err == nil })
+		if !strings.Contains(string(result.Metadata), `"error_code":"file_stale"`) {
+			t.Fatalf("missing structured file error: %s", result.Metadata)
+		}
+		// Replace the transport pump and keep output full. The command dequeue
+		// must wake the host even if the protocol writer cannot make progress.
+		wake := make(chan struct{}, 1)
+		client.OnChange(func() {
+			select {
+			case wake <- struct{}{}:
+			default:
+			}
+		})
+		_, state, _ := client.State()
+		if _, err := client.stream.Write(make([]byte, 67-state.OutputReady)); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		select {
+		case <-wake:
+		default:
+		}
+		if err := client.SendInput(desktop.Event{Kind: desktop.Key, Keysym: 98}); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		select {
+		case <-wake:
+		default:
+			t.Fatal("input dequeue did not wake client while transport output was blocked")
+		}
+	})
+}
+
+func TestOnChangeDeliversOperationErrorAndTerminalState(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		source := &refusedMetadataFixture{hostControlFixture: newHostControlFixture(t)}
+		peer := serveHostPeer(t, 73, source, native.ServerConfig{})
+		client, err := NewClient(53, 0, true, Options{Cursor: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		until := onChangePump(t, peer, client)
+		until("operation error", func() bool { return errors.Is(client.TakeOperationError(), desktop.ErrCursorUnavailable) })
+		terminal := make(chan Status, 1)
+		client.OnChange(func() {
+			st, _, _ := client.State()
+			client.Drain(make([]byte, 16))
+			if st == Closed || st == Failed {
+				client.Close()
+				terminal <- st
+			}
+		})
+		client.EndInput()
+		select {
+		case <-terminal:
+		case <-time.After(time.Second):
+			t.Fatal("no terminal callback, or reentrant Close deadlocked")
+		}
+	})
 }

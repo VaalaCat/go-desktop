@@ -12,7 +12,7 @@ protobuf types. Use `protoc -I idl/schema --go_out=idl/pb
 idl/schema/godesktop/v1/session.proto` (with `protoc-gen-go` on PATH).
 Other consumers can generate native types from the same proto (e.g. Rust prost,
 TypeScript protobuf-es). Browser's exact JS API has a ready `.d.ts` in
-`examples/browser/go-desktop.d.ts`; it does not require protobuf-es.
+[`web/go-desktop.d.ts`](../web/go-desktop.d.ts); it does not require protobuf-es.
 
 `schema/godesktop/v1/extensions.proto` independently provides generated
 NativeVideoInfo, FileOffer/Chunk metadata, semantic geometry/action types and

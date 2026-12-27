@@ -34,7 +34,7 @@ Linux X11 · Wayland（Direct & Portal）         硬件编解码（VideoToolbox
 - **纯 Go（`CGO_ENABLED=0`）直通原生后端：** 标准 Go 工具链直接构建 macOS（ScreenCaptureKit）、Windows（DXGI / GDI）、Linux X11 与 Linux Wayland（Direct / Portal 自动选择）原生能力，无需配 C 编译器、Objective-C 工具链或平台编译标签。
 - **为高性能与弱网体验设计：** 单次原生采集、多查看器共享，每个查看器可按独立尺寸输出（`AttachViewport` / `AttachScaledViewport`）且不改动物理显示器分辨率；自有 Native Session 协议可协商控制与画面分通道传输，动态时走视频或独立 JPEG 预览、静止时自动恢复无损精确像素，支持帧额度自适应以及可选硬件编解码（VideoToolbox / Media Foundation / VA-API）和原生 GPU surface。
 - **易用、极易嵌入：** Go SDK 默认只采集、按需开启输入（`godesktop.Open`），不绑死端口和传输层——把同一个活跃会话直接接进你自己的 WebSocket、SSH、stdio 或任意 `io.ReadWriteCloser`，身份认证、权限与路由完全由宿主应用掌控。
-- **一套引擎，多协议直连：** 同一个采集源直接服务标准 VNC/RFB、可选 RDP（含 Classic RemoteApp）或低时延 Native Session，自带可嵌入的浏览器查看器。
+- **一套引擎，多协议直连：** 同一采集源服务 VNC/RFB 与 RDP 客户端（可选 Classic RemoteApp）。CLI 内置零依赖 [`<go-desktop-viewer>`](web/README.md)，浏览器默认走 Native Session，由本地打包的 Worker 解码。
 - **窗口级定向共享 & AI Computer Use 就绪：** 在受支持的后端上按原生窗口采集、按应用分组授权，不必把整块屏幕交出去；结合可选的跨平台无障碍模块（macOS AX / Linux AT-SPI / Windows UIA），同时提供画面、控件树与语义动作。
 - **跨语言协议复用：** 将 Go 协议引擎编译为浏览器 JS/WASM 或 WASI（`cmd/go-desktop-wasi`），并附带现成的 Rust/Wasmtime 宿主绑定（`bindings/rust`），其他语言可直接复用 RFB 与 Native Session 而不必重写协议栈。
 
@@ -108,7 +108,7 @@ go-desktop serve             # 共享本机桌面
 go-desktop serve --synthetic # 或体验无需桌面权限的交互式合成桌面
 ```
 
-两条命令默认同时启动 Web `:6080`、VNC `:5900` 和 RDP `:3389`。在本机打开 <http://127.0.0.1:6080>。默认监听所有 IPv4 接口且不设密码；可用 `--password` 开启认证、用 `--view-only` 禁用远程输入和剪贴板。回环绑定和安全远程访问见 [CLI 快速入门](docs/guides/quickstart.md)。
+两条命令默认同时启动 Native Session Web `:6080`、VNC `:5900` 和 RDP `:3389`。在本机打开 <http://127.0.0.1:6080>。默认监听所有 IPv4 接口且不设密码；可用 `--password` 开启认证、用 `--view-only` 禁用远程输入和剪贴板。回环绑定和安全远程访问见 [CLI 快速入门](docs/guides/quickstart.md)。
 
 ## 平台支持与权限
 
@@ -125,7 +125,7 @@ go-desktop serve --synthetic # 或体验无需桌面权限的交互式合成桌�
 
 - **上手：** [文档索引](docs/README.md) · [Go SDK 指南](docs/guides/getting-started.md) · [CLI 快速入门](docs/guides/quickstart.md)
 - **嵌入与路由：** [嵌入指南](docs/guides/embedding.md) · [长期多查看器会话](docs/guides/persistent-embedding.md) · [窗口与应用目标共享](docs/guides/target-sessions.md)
-- **协议与跨语言：** [协议选择](docs/guides/protocols.md) · [Native Session 线协议参考](docs/reference/session.md) · [RDP 模块](protocol/rdp/README.md) · [浏览器 WASM](examples/browser/README.md) · [Rust / WASI 宿主](bindings/rust/README.md)
+- **协议与跨语言：** [协议选择](docs/guides/protocols.md) · [Native Session 线协议参考](docs/reference/session.md) · [RDP 模块](protocol/rdp/README.md) · [浏览器 WASM](web/README.md) · [Rust / WASI 宿主](bindings/rust/README.md)
 - **项目与安全：** [安全与漏洞报告](SECURITY.md) · [贡献指南](CONTRIBUTING.md) · [行为准则](CODE_OF_CONDUCT.md) · [变更记录](CHANGELOG.md)
 
 ## 许可证

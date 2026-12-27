@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/VaalaCat/go-desktop/desktop"
+	"github.com/VaalaCat/go-desktop/internal/hostwake"
 	"github.com/VaalaCat/go-desktop/protocol/rfb/internal/wire"
 )
 
@@ -311,6 +312,7 @@ func (c *Client) publishClipboardContent(content desktop.ClipboardContent) {
 	c.clipboard.Content = content.Clone()
 	close(c.clipboardChanged)
 	c.clipboardChanged = make(chan struct{})
+	hostwake.Signal(c.metadataWake)
 }
 func (c *Client) closeClipboard() {
 	c.clipboardMu.Lock()

@@ -23,11 +23,12 @@ func (s *nativeBrowserSession) State() (host.Status, queue.State, error) {
 	return host.Status(v), q, e
 }
 func (s *nativeBrowserSession) FrameInfo() host.FrameInfo {
-	return host.FrameInfo(s.Session.FrameInfo())
+	f := s.Session.FrameInfo()
+	return host.FrameInfo{Width: f.Width, Height: f.Height, Stride: f.Stride, Sequence: f.Sequence}
 }
 func (s *nativeBrowserSession) CopyFrame(b []byte) (host.FrameInfo, error) {
 	v, e := s.Session.CopyFrame(b)
-	return host.FrameInfo(v), e
+	return host.FrameInfo{Width: v.Width, Height: v.Height, Stride: v.Stride, Sequence: v.Sequence}, e
 }
 func (s *nativeBrowserSession) NextInput() (desktop.Event, bool) {
 	e, ok := s.Session.NextInput()

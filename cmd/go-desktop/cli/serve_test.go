@@ -31,7 +31,7 @@ func TestServeOptions(t *testing.T) {
 		{"RDP-only cannot serve a static page alone", []string{"--protocol=rdp", "--rdp-listen=", "--http=127.0.0.1:0"}, "enable at least one listener"},
 		{"shared password too long", []string{"--password=123456789"}, "VNCAuth requires 1–8"},
 		{"explicit VNC password invalid", []string{"--vnc-password=a\rb"}, "VNCAuth requires 1–8"},
-		{"Web-only password validation", []string{"--vnc-listen=", "--rdp-listen=", "--password=a\nb"}, "VNCAuth requires 1–8"},
+		{"RFB Web-only password validation", []string{"--protocol=vnc", "--vnc-listen=", "--rdp-listen=", "--password=a\nb"}, "VNCAuth requires 1–8"},
 		{"paired TLS", []string{"--tls-cert=only.pem"}, "--tls-cert and --tls-key"},
 		{"missing NLA password", []string{"--rdp-security=nla", "--rdp-listen=127.0.0.1:0", "--http=", "--vnc-listen="}, "NLA requires"},
 		{"float flag", []string{"--fps=not-a-number"}, "invalid value for --fps"},

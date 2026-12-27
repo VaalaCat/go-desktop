@@ -33,7 +33,7 @@
 
 - [Protocols and hosts](guides/protocols.md): choose Native Session, RFB/VNC,
   RDP, or a foreign-host interface.
-- [Browser viewer](../examples/browser/README.md): embed the JavaScript/WASM client.
+- [Browser viewer](../web/README.md): embed the JavaScript/WASM client.
 - [WASI ABI](../examples/wasi/abi.h) and [Rust host](../bindings/rust/README.md):
   drive the reactor from a non-browser application.
 - [scrcpy decode example](../examples/scrcpy-decode/README.md): work with Android video.

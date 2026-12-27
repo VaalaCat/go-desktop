@@ -15,6 +15,7 @@ import (
 	"github.com/VaalaCat/go-desktop/desktop"
 	"github.com/VaalaCat/go-desktop/frame"
 	"github.com/VaalaCat/go-desktop/internal/framestore"
+	"github.com/VaalaCat/go-desktop/internal/hostwake"
 	"github.com/VaalaCat/go-desktop/protocol/rfb"
 	"github.com/VaalaCat/go-desktop/transport/queue"
 )
@@ -30,6 +31,7 @@ const (
 
 type Session struct {
 	stream    *queue.Stream
+	change    *hostwake.Change
 	cancel    context.CancelFunc
 	mu        sync.Mutex
 	status    Status
@@ -39,11 +41,13 @@ type Session struct {
 	metadata  *hostDesktop
 	input     chan desktop.Event
 	latest    frame.PixelFrame
+	encoding  string
 	maxPixels int
 }
 type FrameInfo struct {
 	Width, Height, Stride int
 	Sequence              uint64
+	Encoding              string
 }
 
 func newSession(capacity, max int) (*Session, context.Context, error) {
@@ -58,8 +62,15 @@ func newSession(capacity, max int) (*Session, context.Context, error) {
 		return nil, nil, e
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Session{stream: s, cancel: cancel, status: Connecting, input: make(chan desktop.Event, 128), maxPixels: max}, ctx, nil
+	change := hostwake.New()
+	s.SetHostWake(change.Wake())
+	return &Session{stream: s, change: change, cancel: cancel, status: Connecting, input: make(chan desktop.Event, 128), maxPixels: max}, ctx, nil
 }
+
+// OnChange registers the callback for coalesced host-visible updates. Nil unregisters it.
+// Registration schedules an initial call. Callbacks run serially and may
+// re-enter Session methods. Unregistration does not wait for an in-flight call.
+func (s *Session) OnChange(fn func()) { s.change.OnChange(fn) }
 
 // MetadataOptions explicitly opt in to host metadata. Default constructors are capture-only.
 type MetadataOptions struct {
@@ -94,7 +105,8 @@ func newClientWithAuth(capacity, max int, allowNone bool, password string, opt M
 		return nil, e
 	}
 	go func() {
-		c, e := rfb.Connect(ctx, s.stream, rfb.ClientConfig{AllowNone: allowNone, VNCPassword: password, EnableCursor: opt.Cursor, ContinuousUpdates: opt.ContinuousUpdates, EnableClipboard: opt.Clipboard, JPEGQuality: opt.JPEGQuality, PreferTight: opt.JPEGQuality > 0, Limits: rfb.Limits{MaxPixels: s.maxPixels}})
+		var encoding string
+		c, e := rfb.Connect(ctx, s.stream, rfb.ClientConfig{AllowNone: allowNone, VNCPassword: password, EnableCursor: opt.Cursor, ContinuousUpdates: opt.ContinuousUpdates, EnableClipboard: opt.Clipboard, JPEGQuality: opt.JPEGQuality, PreferTight: opt.JPEGQuality > 0, MetadataWake: s.change.Wake(), ObserveImageEncoding: func(name string) { encoding = name }, Limits: rfb.Limits{MaxPixels: s.maxPixels}})
 		if e != nil {
 			s.finish(e)
 			return
@@ -108,12 +120,14 @@ func newClientWithAuth(capacity, max int, allowNone bool, password string, opt M
 		s.client = c
 		s.status = Ready
 		s.mu.Unlock()
+		hostwake.Signal(s.change.Wake())
 		go func() {
 			for {
 				select {
 				case <-ctx.Done():
 					return
 				case ev := <-s.input:
+					hostwake.Signal(s.change.Wake())
 					if e := c.SendInput(ev); e != nil {
 						s.finish(e)
 						return
@@ -157,7 +171,9 @@ func newClientWithAuth(capacity, max int, allowNone bool, password string, opt M
 				return io.ErrClosedPipe
 			}
 			s.latest = next
+			s.encoding = encoding
 			s.mu.Unlock()
+			hostwake.Signal(s.change.Wake())
 			resized = false
 			return nil
 		})
@@ -181,7 +197,7 @@ func NewServerWithOptions(capacity, max, w, h int, allowNone bool, opt MetadataO
 	for i := 3; i < len(b.Pix); i += 4 {
 		b.Pix[i] = 255
 	}
-	d, e := memory.NewOwned(b)
+	d, e := memory.NewOwnedWithInputWake(b, s.change.Wake())
 	if e != nil {
 		s.Close()
 		return nil, e
@@ -196,6 +212,7 @@ func NewServerWithOptions(capacity, max, w, h int, allowNone bool, opt MetadataO
 	return s, nil
 }
 func (s *Session) finish(e error) {
+	defer s.change.Finish()
 	s.mu.Lock()
 	if s.status != Closed && s.status != Failed {
 		if e != nil && !errors.Is(e, context.Canceled) && !errors.Is(e, io.EOF) {
@@ -215,6 +232,7 @@ func (s *Session) finish(e error) {
 	}
 }
 func (s *Session) Close() {
+	s.change.Close()
 	s.mu.Lock()
 	s.status = Closed
 	s.latest = frame.PixelFrame{}
@@ -242,7 +260,7 @@ func (s *Session) FrameInfo() FrameInfo {
 		return FrameInfo{}
 	}
 	b := s.latest.Buffer.Bounds()
-	return FrameInfo{b.Dx(), b.Dy(), b.Dx() * 4, s.latest.Sequence}
+	return FrameInfo{Width: b.Dx(), Height: b.Dy(), Stride: b.Dx() * 4, Sequence: s.latest.Sequence, Encoding: s.encoding}
 }
 
 // CopyFrameDelta exports an immutable latest frame using the caller's exact
@@ -256,8 +274,11 @@ func (s *Session) CopyFrameDelta(after uint64, dst []byte) (frame.PixelDelta, er
 
 // CopyFrame preserves the legacy packed full-frame API.
 func (s *Session) CopyFrame(dst []byte) (FrameInfo, error) {
-	d, err := s.CopyFrameDelta(0, dst)
-	return FrameInfo{d.Width, d.Height, d.Width * 4, d.Sequence}, err
+	s.mu.Lock()
+	f, encoding := s.latest, s.encoding
+	s.mu.Unlock()
+	d, err := f.CopyDelta(0, dst)
+	return FrameInfo{Width: d.Width, Height: d.Height, Stride: d.Width * 4, Sequence: d.Sequence, Encoding: encoding}, err
 }
 func (s *Session) PublishFrame(pix []byte, w, h int) error {
 	s.mu.Lock()

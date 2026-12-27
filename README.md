@@ -34,7 +34,7 @@ Linux X11 · Wayland (Direct & Portal)          HW Codecs (VideoToolbox / MF / V
 - **Pure Go (`CGO_ENABLED=0`), native backends:** Build for macOS (ScreenCaptureKit), Windows (DXGI / GDI), Linux X11, and Linux Wayland (automatic Direct / Portal selection) with a standard Go toolchain—no C compiler, Objective-C toolchain, or platform build tags.
 - **High-performance capture & weak-network adaptation:** Capture once and fan out to multiple viewers with independent output scaling (`AttachViewport` / `AttachScaledViewport`) without changing the physical monitor resolution. Native Session can negotiate separate control and picture lanes, pair lossy video or independent JPEG previews during motion with lossless exact-pixel recovery at rest, adapt in-flight frame credits, and add optional hardware codecs (VideoToolbox, Media Foundation, VA-API) and native GPU surfaces.
 - **Easy to use, easy to embed:** Start with a capture-only-by-default Go API (`godesktop.Open`), then attach the exact same live session directly to your own WebSocket, SSH, stdio, or `io.ReadWriteCloser` stream. No hardcoded listener—your application owns authentication, authorization, and routing.
-- **One engine, multiple protocols:** Serve standard VNC/RFB clients, optional RDP (including Classic RemoteApp), or low-latency Native Session from the same capture source, alongside an embeddable browser viewer.
+- **One engine, multiple protocols:** Serve the same capture to VNC/RFB and RDP clients (including optional Classic RemoteApp). The zero-dependency [`<go-desktop-viewer>`](web/README.md) uses Native Session by default in the CLI, with a locally bundled decoding Worker.
 - **Window-level sharing & AI Computer Use ready:** On supported backends, capture individual windows natively and authorize by application group instead of cropping the whole monitor; optional accessibility modules (macOS AX, Linux AT-SPI, Windows UIA) pair pixels and input with semantic UI inspection and actions.
 - **Cross-language protocol reuse:** Compile the Go protocol engine to JS/WASM for browsers or WASI (`cmd/go-desktop-wasi`) with a ready-made Rust/Wasmtime host (`bindings/rust`), so non-Go applications can speak RFB and Native Session without rewriting them.
 
@@ -109,7 +109,7 @@ go-desktop serve             # Share the local desktop
 go-desktop serve --synthetic # Or try an interactive demo without desktop permissions
 ```
 
-By default, either command starts Web on `:6080`, VNC on `:5900`, and RDP on `:3389`. Open <http://127.0.0.1:6080> on the host. The listeners bind to all IPv4 interfaces without a password; use `--password` for authentication and `--view-only` to disable remote input and clipboard. See the [CLI quickstart](docs/guides/quickstart.md) for loopback binding and safe remote access.
+By default, either command starts Native Session Web on `:6080`, VNC on `:5900`, and RDP on `:3389`. Open <http://127.0.0.1:6080> on the host. The listeners bind to all IPv4 interfaces without a password; use `--password` for authentication and `--view-only` to disable remote input and clipboard. See the [CLI quickstart](docs/guides/quickstart.md) for loopback binding and safe remote access.
 
 ## Platform support & permissions
 
@@ -126,7 +126,7 @@ See the [capability matrix](docs/capabilities.md) and [platform setup](docs/guid
 
 - **Start:** [Documentation index](docs/README.md) · [Go SDK guide](docs/guides/getting-started.md) · [CLI quickstart](docs/guides/quickstart.md)
 - **Embed & route:** [Embedding guide](docs/guides/embedding.md) · [Persistent multi-viewer sessions](docs/guides/persistent-embedding.md) · [Window & app targeting](docs/guides/target-sessions.md)
-- **Protocols & cross-language:** [Protocol selection](docs/guides/protocols.md) · [Native Session wire reference](docs/reference/session.md) · [RDP module](protocol/rdp/README.md) · [Browser WASM](examples/browser/README.md) · [Rust / WASI host](bindings/rust/README.md)
+- **Protocols & cross-language:** [Protocol selection](docs/guides/protocols.md) · [Native Session wire reference](docs/reference/session.md) · [RDP module](protocol/rdp/README.md) · [Browser WASM](web/README.md) · [Rust / WASI host](bindings/rust/README.md)
 - **Project:** [Security & vulnerability reporting](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Code of conduct](CODE_OF_CONDUCT.md) · [Changelog](CHANGELOG.md)
 
 ## License

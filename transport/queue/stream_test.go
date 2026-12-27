@@ -140,3 +140,46 @@ func TestIdleHostPumpAllocations(t *testing.T) {
 		t.Fatalf("uncontended feed/drain allocations=%f", a)
 	}
 }
+
+func TestStreamHostWakeOnlyForProtocolTraffic(t *testing.T) {
+	s, err := New(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	wake := make(chan struct{}, 1)
+	s.SetHostWake(wake)
+	p := []byte{42}
+	if _, err := s.Feed(p); err != nil {
+		t.Fatal(err)
+	}
+	assertHostWake(t, wake, false)
+	if n, err := s.Read(p); n != 1 || err != nil {
+		t.Fatal(n, err)
+	}
+	assertHostWake(t, wake, true)
+	if s.StateSnapshot().InputFree != 1 {
+		t.Fatal("read did not free feed space")
+	}
+	if _, err := s.Write(p); err != nil {
+		t.Fatal(err)
+	}
+	assertHostWake(t, wake, true)
+	if s.Drain(p) != 1 {
+		t.Fatal("write was not drainable")
+	}
+	assertHostWake(t, wake, false)
+}
+
+func assertHostWake(t *testing.T, wake <-chan struct{}, want bool) {
+	t.Helper()
+	got := false
+	select {
+	case <-wake:
+		got = true
+	default:
+	}
+	if got != want {
+		t.Fatalf("host wake = %t, want %t", got, want)
+	}
+}

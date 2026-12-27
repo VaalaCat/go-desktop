@@ -2,15 +2,20 @@
 
 ## [Unreleased]
 
-- Native desktop capture, input, cursor, clipboard, and display management with explicit permissions.
-- Native Session and standard RFB/VNC clients and servers; optional RDP, RTSP, ONVIF, scrcpy, and accessibility modules.
-- Lossless frame processing, optional hardware video, and native GPU surface leases.
-- Go, JavaScript/WASM, WASI, and Rust interfaces, with optional Protocol Buffers metadata.
-- A self-contained `go-desktop serve` binary serving Web, VNC, and RDP from the same desktop, with a mobile-friendly English Web viewer and an interactive synthetic demo. Native Session remains available over stdio.
-- CGO-disabled builds, Android/iOS ARM64 client build isolation, and native Linux Wayland Direct and Portal backends.
-- Selected-display mode changes that can preserve RFB and Native Session connections on supported backends.
-- X11 Unicode input and clipboard support, and RDP TLS with an option to require CredSSP NLA.
-- A persistent embedding example and a runnable one-shot screenshot example.
+## [v0.2.0] - 2026-12-27
+
+- Switched `go-desktop serve` Web to Native Session (`/session` and `/session/preview`) by default with `/api/auth` same-origin cookie sign-in, 8 KiB preview datagrams, capability-gated display management, and real RFB decoding encoding reporting.
+- Moved the browser SDK from `examples/browser/` to `web/` with a single `scripts/build-web.sh` build entry outputting JS, TypeScript declarations, reference page, and WASM (plus `--embed` mode for the 9-asset single binary).
+- Added event-driven `host.Session.OnChange` and WASM `onChange(handle, fn)` / `__goDesktopReady()`, eliminating idle polling while preserving main-thread fallback.
+- Unified Go, WASM, HTTP `/api/auth`, and browser SDK errors as structured `{ code, message }` (`DesktopError`, including `cursor-unavailable`, `auth-failed`, `digitizer-stale`, and `video-decode-timeout`).
+- Added the three-layer browser SDK (`DesktopTransport`, OffscreenCanvas `desktop-worker.js` with Worker/WASM reuse and `.wasm.gz` support, independent `web/input.js`, and customizable `<go-desktop-viewer>` Web Component covering all 54 client WASM exports).
+- Deduplicated high-level browser APIs to `typeText()`, `getStats()`, and `sendPointer()`, added configurable `videoDecodeTimeoutMs`, and coalesced backpressure mouse, multi-touch, and pen moves.
+
+## [v0.1.0] - 2026-12-26
+
+- Initial public release of `go-desktop`: pure-Go (`CGO_ENABLED=0`) native desktop capture, input, cursor, clipboard, and display management across macOS, Windows, Linux X11, and Linux Wayland (Direct and Portal).
+- Shared multi-viewer capture engine with RFB/VNC, Native Session, optional RDP (including Classic RemoteApp), optional hardware video codecs, optional accessibility bridge, and WASI / Rust host bindings.
+- Self-contained Cobra CLI (`go-desktop serve`) with concurrent Web, VNC, and RDP serving and an interactive synthetic desktop.
 
 The Native Session protocol and foreign-host ABI start at version 1. See the
 [capability matrix](docs/capabilities.md) for platform and integration support.

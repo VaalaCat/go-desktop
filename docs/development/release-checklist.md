@@ -21,7 +21,8 @@
   clean module cache, `GOWORK=off`, and no consumer `replace` directives. It
   also verifies a versioned CLI installation.
 - [ ] Run `bash scripts/build-release.sh --all` to build the six self-contained
-  binaries for Linux, macOS, and Windows on amd64 and arm64. Check
+  binaries for Linux, macOS, and Windows on amd64 and arm64. The script calls
+  `build-web.sh --embed` to stage the nine Web runtime assets. Check
   `dist/release/SHA256SUMS.txt` and smoke-test the embedded viewer on a supported
   host. Cross-compilation does not verify native desktop access.
 

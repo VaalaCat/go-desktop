@@ -9,6 +9,7 @@ import (
 	"os"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/VaalaCat/go-desktop/codec/h264"
@@ -38,6 +39,10 @@ func (f fixtureEncoder) EncodeSurface(_ context.Context, _ frame.SurfaceFrame, _
 func (f fixtureEncoder) Close() error { return nil }
 
 func TestVideoHostPreservesPacketBackpressure(t *testing.T) {
+	synctest.Test(t, testVideoHostPreservesPacketBackpressure)
+}
+
+func testVideoHostPreservesPacketBackpressure(t *testing.T) {
 	data, e := os.ReadFile("../../../codec/h264/hwcodec/testdata/synthetic-2frames.h264")
 	if e != nil {
 		t.Fatal(e)
@@ -63,19 +68,15 @@ func TestVideoHostPreservesPacketBackpressure(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer client.Close()
-	pumpHost(t, peer, client, func() bool { _, ok := client.VideoInfo(); return ok })
+	until := onChangePump(t, peer, client)
+	until("first encoded video packet", func() bool { _, ok := client.VideoInfo(); return ok })
 	i, e := client.CopyVideo(nil)
 	if !errors.Is(e, io.ErrShortBuffer) || i.Sequence != 1 || !i.Reset || i.Bytes != len(data) {
 		t.Fatalf("query consumed or invalid: %+v %v", i, e)
 	}
 	// Pump the prefetched reply through the transport without consuming the first packet.
-	pumpHost(t, peer, client, func() bool { return source.reads.Load() >= 2 })
-	pumps := 0
-	pumpHost(t, peer, client, func() bool {
-		pumps++
-		time.Sleep(time.Microsecond)
-		return pumps > 100
-	})
+	until("prefetched video", func() bool { return source.reads.Load() >= 2 })
+	synctest.Wait()
 	if reads := source.reads.Load(); reads != 2 {
 		t.Fatalf("unconsumed video advanced source to %d (window is 2)", reads)
 	}
@@ -84,7 +85,7 @@ func TestVideoHostPreservesPacketBackpressure(t *testing.T) {
 	if e != nil || p != i || !bytes.Equal(dst, data) {
 		t.Fatal("first packet mismatch", p, e)
 	}
-	pumpHost(t, peer, client, func() bool { _, ok := client.VideoInfo(); return ok })
+	until("next encoded video packet", func() bool { _, ok := client.VideoInfo(); return ok })
 	second, e := client.TakeVideo()
 	if e != nil || second.Sequence != 2 || second.Reset || !bytes.Equal(second.AnnexB, data) {
 		t.Fatalf("next packet %+v %v", second, e)

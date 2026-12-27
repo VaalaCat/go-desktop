@@ -15,8 +15,6 @@ for os in darwin windows linux; do
   (cd codec/h264/hwcodec;GOOS="$os" GOARCH="$arch" go build -buildvcs=false -trimpath -ldflags='-s -w' -o "$d/go-desktop-gpu-check$ext" ./cmd/go-desktop-gpu-check)
  done
 done
-mkdir -p "$out/wasm"
+bash scripts/build-web.sh "$out/wasm"
 GOOS=wasip1 GOARCH=wasm go build -buildvcs=false -trimpath -ldflags='-s -w' -buildmode=c-shared -o "$out/wasm/go-desktop-wasi.wasm" ./cmd/go-desktop-wasi
-GOOS=js GOARCH=wasm go build -buildvcs=false -trimpath -ldflags='-s -w' -o "$out/wasm/go-desktop-browser.wasm" ./cmd/go-desktop-browser
 (cd codec/h264/hwcodec;GOOS=js GOARCH=wasm go build -buildvcs=false -trimpath -ldflags='-s -w' -o "$out/wasm/native-surface-browser.wasm" ./cmd/go-desktop-browser-surface-check)
-cp -f "$(go env GOROOT)/lib/wasm/wasm_exec.js" "$out/wasm/"

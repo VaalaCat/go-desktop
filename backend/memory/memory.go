@@ -10,15 +10,17 @@ import (
 
 	"github.com/VaalaCat/go-desktop/desktop"
 	"github.com/VaalaCat/go-desktop/frame"
+	"github.com/VaalaCat/go-desktop/internal/hostwake"
 )
 
 type Desktop struct {
-	mu      sync.Mutex
-	current frame.Frame
-	changed chan struct{}
-	closed  bool
-	events  chan desktop.Event
-	done    chan struct{}
+	mu        sync.Mutex
+	current   frame.Frame
+	changed   chan struct{}
+	closed    bool
+	events    chan desktop.Event
+	inputWake chan<- struct{}
+	done      chan struct{}
 }
 
 // New copies caller pixels; NewOwned instead takes ownership of an already
@@ -29,11 +31,15 @@ func New(b *frame.Buffer) (*Desktop, error) {
 	}
 	return NewOwned(b.Clone())
 }
-func NewOwned(b *frame.Buffer) (*Desktop, error) {
+func NewOwned(b *frame.Buffer) (*Desktop, error) { return NewOwnedWithInputWake(b, nil) }
+
+// NewOwnedWithInputWake also signals the host when an input event is enqueued.
+// The receiver must leave the channel open while it is attached.
+func NewOwnedWithInputWake(b *frame.Buffer, wake chan<- struct{}) (*Desktop, error) {
 	if e := b.Validate(frame.DefaultMaxPixels); e != nil {
 		return nil, e
 	}
-	return &Desktop{current: frame.Frame{Buffer: b, Sequence: 1, Time: time.Now()}, changed: make(chan struct{}), events: make(chan desktop.Event, 128), done: make(chan struct{})}, nil
+	return &Desktop{current: frame.Frame{Buffer: b, Sequence: 1, Time: time.Now()}, changed: make(chan struct{}), events: make(chan desktop.Event, 128), inputWake: wake, done: make(chan struct{})}, nil
 }
 
 // Publish copies a borrowed buffer for backwards compatibility.
@@ -81,6 +87,7 @@ func (d *Desktop) Input(ctx context.Context, e desktop.Event) error {
 	case <-d.done:
 		return errors.New("memory: closed")
 	case d.events <- e:
+		hostwake.Signal(d.inputWake)
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()

@@ -55,7 +55,7 @@ INSTRUCTIONS = {
     "macOS": "\n解压后：bash run-test.command。Apple Silicon / Intel 自动选择。未公证；若系统阻止运行，使用 source/ 本地构建，不绕过系统保护。\n",
     "Windows": "\n解压后：在 PowerShell 运行 .\\run-test.ps1。AMD64/ARM64 自动选择。本轮只查 GPU 可运行 .\\run-test.ps1 --gpu-only（无桌面采集、无需选择显示器或授权键鼠）。GPU 路径需系统 Media Foundation 和兼容硬件；N 版或缺少硬件明确报错。虚拟屏使用已安装并启用的签名 IddCx 驱动（如 VirtualDrivers/Virtual-Display-Driver），先按 Windows 显示设置扩展，随后在一键工具选择该活动屏；本包不安装驱动。\n",
     "Linux": "\n解压后：bash run-test.sh。AMD64/ARM64 自动选择。Wayland 只有一个可选 render node 时一键自动试原生 GPU；多个设备/非 wlroots compositor 明确报告不可用。默认 VA 编解码直接系统 libva/DRM 驱动，不加载 GStreamer，不执行任何安装。\n",
-    "WASM": "\nbin/ 中包含 WASI、JS/WASM 与 WebCodecs surface demo。source/examples/wasi、source/examples/browser 提供实际 direct Session roundtrip，source/bindings/rust 为 Rust Wasmtime host；接口说明从 source/docs/README.md 查阅。\n"
+    "WASM": "\nbin/ 中包含 WASI、JS/WASM 与 WebCodecs surface demo。source/examples/wasi、source/web/README.md 提供 direct Session roundtrip 的运行说明，source/bindings/rust 为 Rust Wasmtime host；接口说明从 source/docs/README.md 查阅。\n"
 }
 
 def digest(data):

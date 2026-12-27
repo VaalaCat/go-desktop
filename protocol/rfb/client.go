@@ -68,6 +68,8 @@ type Client struct {
 	scratch                                       []byte
 	lastRect                                      bool
 	observeEncoding                               func(int32)
+	observeImageEncoding                          func(string)
+	metadataWake                                  chan<- struct{}
 	trackCopyRects                                bool               // only the reader-owned Source enables this
 	decodedCopies                                 []frame.CopyRegion // reused between framebuffer updates
 }
@@ -84,6 +86,8 @@ func Connect(ctx context.Context, conn io.ReadWriteCloser, cfg ClientConfig) (*C
 	c.legacyClipboardUTF8Fallback = cfg.LegacyClipboardUTF8Fallback
 	c.lastRect = cfg.EnableLastRect && !c.nativeMode
 	c.observeEncoding = cfg.ObserveEncoding
+	c.observeImageEncoding = cfg.ObserveImageEncoding
+	c.metadataWake = cfg.MetadataWake
 	if c.cursorEnabled {
 		c.cursorChanged = make(chan struct{})
 	}
@@ -439,8 +443,10 @@ func (c *Client) readFramebuffer() (frame.Update, error) {
 		if total > limit {
 			return out, fmt.Errorf("rfb: framebuffer update pixel budget exceeded")
 		}
+		var name string
 		switch enc {
 		case EncodingRaw:
+			name = "Raw"
 			rowBytes := w * c.format.bytes()
 			if cap(c.scratch) < rowBytes {
 				c.scratch = make([]byte, rowBytes)
@@ -453,6 +459,7 @@ func (c *Client) readFramebuffer() (frame.Update, error) {
 				c.format.decode(c.buffer.Row(yy, x, w), scratch)
 			}
 		case EncodingOpenH264:
+			name = "OpenH264"
 			if c.video.factory == nil || c.format.Depth != 24 {
 				return out, fmt.Errorf("rfb: H264 not enabled")
 			}
@@ -463,13 +470,18 @@ func (c *Client) readFramebuffer() (frame.Update, error) {
 				return out, e
 			}
 		case EncodingTight:
+			name = "Tight"
 			if !c.tightEnabled {
 				return out, fmt.Errorf("rfb: Tight not enabled")
 			}
 			if e := c.tight.decode(c.read, c.buffer, r, c.format); e != nil {
 				return out, e
 			}
+			if c.tight.decodedJPEG {
+				name = "Tight JPEG"
+			}
 		case EncodingZRLE:
+			name = "ZRLE"
 			if !c.zrleEnabled {
 				return out, fmt.Errorf("rfb: ZRLE not enabled")
 			}
@@ -477,6 +489,7 @@ func (c *Client) readFramebuffer() (frame.Update, error) {
 				return out, e
 			}
 		case EncodingCopyRect:
+			name = "CopyRect"
 			if !c.copyRect {
 				return out, fmt.Errorf("rfb: CopyRect not enabled")
 			}
@@ -503,6 +516,9 @@ func (c *Client) readFramebuffer() (frame.Update, error) {
 			}
 		default:
 			return out, fmt.Errorf("rfb: unsupported encoding %d", enc)
+		}
+		if c.observeImageEncoding != nil {
+			c.observeImageEncoding(name)
 		}
 		out.Damage = append(out.Damage, r)
 	}

@@ -6,6 +6,8 @@ import (
 	"io"
 	"sync"
 	"time"
+
+	"github.com/VaalaCat/go-desktop/internal/hostwake"
 )
 
 const (
@@ -55,6 +57,7 @@ type Datagrams struct {
 	capacity int
 	closed   bool
 	changed  chan struct{}
+	hostWake chan<- struct{}
 }
 
 func NewDatagrams(capacity int) (*Datagrams, error) {
@@ -63,6 +66,15 @@ func NewDatagrams(capacity int) (*Datagrams, error) {
 	}
 	return &Datagrams{capacity: capacity}, nil
 }
+
+// SetHostWake sets the nonblocking notification for protocol-side sends and receives.
+// The receiver must leave the channel open while it is attached.
+func (d *Datagrams) SetHostWake(wake chan<- struct{}) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.hostWake = wake
+}
+
 func (d *Datagrams) MaxDatagramSize() int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -129,7 +141,11 @@ func (d *Datagrams) WaitSend(ctx context.Context) error {
 func (d *Datagrams) TrySend(p []byte) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.tryPush(&d.out, p) == nil
+	if d.tryPush(&d.out, p) != nil {
+		return false
+	}
+	hostwake.Signal(d.hostWake)
+	return true
 }
 func (d *Datagrams) Feed(p []byte) (int, error) {
 	d.mu.Lock()
@@ -171,6 +187,7 @@ func (d *Datagrams) Receive(ctx context.Context) ([]byte, error) {
 		if len(d.in.packets) > 0 {
 			p := d.in.pop()
 			d.notifyLocked()
+			hostwake.Signal(d.hostWake)
 			d.mu.Unlock()
 			return p.data, nil
 		}

@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/VaalaCat/go-desktop/desktop"
 	"image"
+	"io"
 	"unicode/utf8"
+
+	"github.com/VaalaCat/go-desktop/desktop"
 )
 
 // DisplayControl can be satisfied by desktop/engine.Session. Enumeration is
@@ -32,6 +34,8 @@ func (e *remoteFailure) Error() string {
 }
 func (e *remoteFailure) Is(target error) bool {
 	switch e.Code {
+	case "cursor-unavailable":
+		return target == desktop.ErrCursorUnavailable
 	case "file_unauthorized":
 		return target == ErrFileUnauthorized
 	case "file_stale":
@@ -55,10 +59,26 @@ func (e *remoteFailure) Is(target error) bool {
 	case "semantic-unavailable":
 		return target == ErrSemanticUnavailable
 	default:
-		return e.Code == "unsupported" && (target == ErrUnsupported || target == desktop.ErrUnsupportedInput || target == desktop.ErrUnsupportedClipboard)
+		return e.Code == "unsupported" && (target == ErrUnsupported || target == desktop.ErrUnsupportedInput || target == desktop.ErrUnsupportedClipboard || target == desktop.ErrUnsupportedDisplayMode || target == desktop.ErrUnsupportedTarget)
 	}
 }
-func failureBody(e error) []byte {
+
+// ErrorDetails is the structured diagnostic used by host APIs and HTTP.
+type ErrorDetails struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+// DescribeError preserves a remote failure code or classifies a local sentinel.
+func DescribeError(e error) ErrorDetails {
+	var remote *remoteFailure
+	if errors.As(e, &remote) && remote.Code != "" {
+		return ErrorDetails{remote.Code, remote.Message}
+	}
+	var coded interface{ ErrorCode() string }
+	if errors.As(e, &coded) {
+		return ErrorDetails{coded.ErrorCode(), e.Error()}
+	}
 	code := "failed"
 	switch {
 	case errors.Is(e, ErrFileUnauthorized):
@@ -83,14 +103,36 @@ func failureBody(e error) []byte {
 		code = "semantic-denied"
 	case errors.Is(e, ErrSemanticUnavailable):
 		code = "semantic-unavailable"
-	case errors.Is(e, ErrUnsupported), errors.Is(e, desktop.ErrUnsupportedInput), errors.Is(e, desktop.ErrUnsupportedClipboard), errors.Is(e, desktop.ErrUnsupportedDisplayMode), errors.Is(e, desktop.ErrCursorUnavailable):
+	case errors.Is(e, desktop.ErrCursorUnavailable):
+		code = "cursor-unavailable"
+	case errors.Is(e, ErrUnsupported), errors.Is(e, desktop.ErrUnsupportedInput), errors.Is(e, desktop.ErrUnsupportedClipboard), errors.Is(e, desktop.ErrUnsupportedDisplayMode), errors.Is(e, desktop.ErrUnsupportedTarget):
 		code = "unsupported"
+	case errors.Is(e, ErrUntrusted):
+		code = "untrusted"
+	case errors.Is(e, ErrProtocol):
+		code = "protocol"
+	case errors.Is(e, ErrClosed), errors.Is(e, io.ErrClosedPipe), errors.Is(e, io.EOF):
+		code = "closed"
+	case errors.Is(e, context.DeadlineExceeded):
+		code = "timeout"
+	case errors.Is(e, context.Canceled):
+		code = "aborted"
+	case errors.Is(e, desktop.ErrControlBusy):
+		code = "control-busy"
+	case errors.Is(e, desktop.ErrPermissionRequired):
+		code = "permission-denied"
+	case errors.Is(e, desktop.ErrInvalidClipboard):
+		code = "invalid-argument"
 	}
-	m := e.Error()
-	if len(m) > 1024 {
-		m = m[:1024]
+	return ErrorDetails{code, e.Error()}
+}
+
+func failureBody(e error) []byte {
+	failure := DescribeError(e)
+	if len(failure.Message) > 1024 {
+		failure.Message = failure.Message[:1024]
 	}
-	b, _ := json.Marshal(remoteFailure{code, m})
+	b, _ := json.Marshal(remoteFailure{failure.Code, failure.Message})
 	return b
 }
 func jsonBody(v any) ([]byte, error) {

@@ -51,9 +51,9 @@ explicitly set `rfb.ServerConfig.VNCPassword` or `AllowNone` in their own host.
 
 ## Serve WebSocket with HTTPS
 
-Use the self-contained release binary to serve the viewer. The same VNC
-password applies to TCP and the browser's `/vnc` WebSocket. This example
-disables raw TCP VNC:
+Use the self-contained release binary. `--protocol vnc` switches the browser
+from the default Native Session to the `/vnc` WebSocket. The same VNC password
+applies to TCP and `/vnc`. This example disables raw TCP VNC:
 
 ```sh
 go-desktop serve --protocol vnc --vnc-listen='' --http 127.0.0.1:6080 \
@@ -63,7 +63,7 @@ go-desktop serve --protocol vnc --vnc-listen='' --http 127.0.0.1:6080 \
 Open `https://127.0.0.1:6080` with a certificate trusted by the browser and
 valid for that address. WebSocket origin checks still apply. If a raw VNC
 listener is enabled, these TLS flags do not encrypt it. For separate viewer
-assets or authentication behavior, see the [browser guide](../../examples/browser/README.md).
+assets or authentication behavior, see the [browser guide](../../web/README.md).
 
 ## Embed a remote RFB desktop as a source
 

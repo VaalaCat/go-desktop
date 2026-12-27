@@ -300,12 +300,14 @@ func (e *tightEncoder) writeData(w *bufio.Writer, data []byte, mode tightStream)
 }
 
 type tightDecoder struct {
-	streams  [4]deflateSegments
-	scratch  []byte
-	gradient []uint32
+	decodedJPEG bool
+	streams     [4]deflateSegments
+	scratch     []byte
+	gradient    []uint32
 }
 
 func (d *tightDecoder) decode(rd *bufio.Reader, b *frame.Buffer, r image.Rectangle, p PixelFormat) error {
+	d.decodedJPEG = false
 	ctl, e := rd.ReadByte()
 	if e != nil {
 		return e
@@ -368,6 +370,7 @@ func (d *tightDecoder) decode(rd *bufio.Reader, b *frame.Buffer, r image.Rectang
 				row[i], row[i+1], row[i+2], row[i+3] = byte(bl>>8), byte(g>>8), byte(rr>>8), 255
 			}
 		}
+		d.decodedJPEG = true
 		return nil
 	}
 	// We never advertise the optional WithoutZlib pseudo-encoding.

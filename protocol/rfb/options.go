@@ -5,11 +5,11 @@
 package rfb
 
 import (
-	"errors"
 	"time"
 
 	"github.com/VaalaCat/go-desktop/codec/h264"
 	"github.com/VaalaCat/go-desktop/frame"
+	"github.com/VaalaCat/go-desktop/internal/errcode"
 )
 
 const (
@@ -117,6 +117,12 @@ type ClientConfig struct {
 	// ObserveEncoding is an optional CPU framebuffer diagnostic hook for parsed rectangle headers,
 	// including pseudo-encodings. It runs on the reader and must not block or re-enter it.
 	ObserveEncoding func(int32)
+	// ObserveImageEncoding reports successfully decoded image rectangles, with Tight JPEG
+	// distinguished from lossless Tight. The reader calls it synchronously.
+	ObserveImageEncoding func(string)
+	// MetadataWake receives a coalescible signal for cursor or clipboard changes.
+	// The receiver must leave the channel open while it is attached.
+	MetadataWake chan<- struct{}
 	// ContinuousUpdates opts into server-driven updates after explicit support response.
 	ContinuousUpdates bool
 	AllowNone         bool
@@ -144,9 +150,9 @@ type ClientConfig struct {
 
 // ErrNativeVideoRequired identifies strict native-video incompatibility.
 // Reconnect using the ordinary lossless or CPU H264 configuration if needed.
-var ErrNativeVideoRequired = errors.New("rfb: native full-frame OpenH264 required")
+var ErrNativeVideoRequired = errcode.New("native-video-required", "rfb: native full-frame OpenH264 required")
 
-var ErrSecurity = errors.New("rfb: no compatible security configuration; supply VNCAuth credentials or explicitly allow None only on trusted streams")
+var ErrSecurity = errcode.New("security-negotiation", "rfb: no compatible security configuration; supply VNCAuth credentials or explicitly allow None only on trusted streams")
 
 // ErrAuthentication reports a rejected VNCAuth challenge without exposing credentials.
-var ErrAuthentication = errors.New("rfb: authentication failed")
+var ErrAuthentication = errcode.New("auth-failed", "rfb: authentication failed")

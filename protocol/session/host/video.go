@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 
+	"github.com/VaalaCat/go-desktop/internal/hostwake"
 	"github.com/VaalaCat/go-desktop/media"
 
 	native "github.com/VaalaCat/go-desktop/protocol/session"
@@ -43,6 +44,7 @@ func (s *Session) videoLoop(ctx context.Context, c *native.Client) {
 		}
 		s.videoPacket = p
 		s.mu.Unlock()
+		hostwake.Signal(s.change.Wake())
 		// Video dependencies must not be silently overwritten. A consumer who
 		// stops reading pauses the visual request stream, not input or metadata.
 		select {
