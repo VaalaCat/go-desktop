@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [v0.2.1] - 2026-12-27
+
+- Fixed Native Session `watchCursor` exiting permanently when a viewport cursor is transiently unavailable before the first frame establishes geometry.
+- Fixed fixed-size viewport (`AttachViewport`) cursor readiness wakeups on the first frame, and prevented X11 `cursorTracker.snapshot` from returning an already-closed channel on permanent failure.
+
 ## [v0.2.0] - 2026-12-27
 
 - Switched `go-desktop serve` Web to Native Session (`/session` and `/session/preview`) by default with `/api/auth` same-origin cookie sign-in, 8 KiB preview datagrams, capability-gated display management, and real RFB decoding encoding reporting.

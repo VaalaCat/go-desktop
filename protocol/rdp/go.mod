@@ -3,7 +3,7 @@ module github.com/VaalaCat/go-desktop/protocol/rdp
 go 1.27.4
 
 require (
-	github.com/VaalaCat/go-desktop v0.2.0
+	github.com/VaalaCat/go-desktop v0.2.1
 	github.com/gen2brain/rdp v0.1.2
 	github.com/jezek/xgb v1.3.1
 	github.com/jfjallid/go-smb v0.12.0

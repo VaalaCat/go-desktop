@@ -8,6 +8,7 @@ import (
 	"github.com/VaalaCat/go-desktop/backend/memory"
 	"github.com/VaalaCat/go-desktop/codec/h264"
 	"github.com/VaalaCat/go-desktop/desktop"
+	"github.com/VaalaCat/go-desktop/desktop/engine"
 	"github.com/VaalaCat/go-desktop/frame"
 	"github.com/VaalaCat/go-desktop/protocol/rfb"
 	"image"
@@ -19,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -502,6 +504,159 @@ func TestPictureControlCapabilities(t *testing.T) {
 			if err := c.SetOutputSize(ctx, 50, image.Point{}); !errors.Is(err, ErrUnsupported) {
 				t.Fatal(err)
 			}
+		})
+	}
+}
+
+type startupCursorSource struct {
+	*fixture
+	firstFrame  <-chan struct{}
+	cursorReady <-chan struct{}
+}
+
+func (s startupCursorSource) Snapshot(ctx context.Context) (frame.Frame, <-chan struct{}, error) {
+	select {
+	case <-s.firstFrame:
+		return s.fixture.Snapshot(ctx)
+	case <-ctx.Done():
+		return frame.Frame{}, nil, ctx.Err()
+	}
+}
+
+func (s startupCursorSource) CursorSnapshot(ctx context.Context) (desktop.Cursor, <-chan struct{}, error) {
+	select {
+	case <-s.cursorReady:
+		return s.fixture.CursorSnapshot(ctx)
+	default:
+		return desktop.Cursor{}, s.cursorReady, desktop.ErrCursorUnavailable
+	}
+}
+
+type startupCursorProvider struct{ source desktop.Desktop }
+
+func (p startupCursorProvider) Open(context.Context, desktop.Spec) (desktop.Desktop, error) {
+	return p.source, nil
+}
+func (startupCursorProvider) Capabilities(context.Context) (desktop.Capabilities, error) {
+	return desktop.Capabilities{Capture: true, Cursor: true}, nil
+}
+func (startupCursorProvider) ListDisplays(context.Context) ([]desktop.Display, error) {
+	return nil, nil
+}
+
+func TestCursorWatchBeforeFirstFrame(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		viewport  bool
+		scaled    bool
+		permanent bool
+		position  image.Point
+	}{
+		{name: "temporary unavailability", position: image.Pt(2, 3)},
+		{name: "permanent unavailability", permanent: true},
+		{name: "fixed viewport", viewport: true, position: image.Pt(1, 3)},
+		{name: "scaled viewport", viewport: true, scaled: true, position: image.Pt(1, 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				pixels, err := frame.New(16, 8, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				mem, err := memory.NewOwned(pixels)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer mem.Close()
+				firstFrame := make(chan struct{})
+				var cursorReady chan struct{}
+				if !tc.permanent {
+					cursorReady = make(chan struct{})
+					if tc.viewport {
+						close(cursorReady)
+					}
+				}
+				source := startupCursorSource{&fixture{Desktop: mem}, firstFrame, cursorReady}
+				var view desktop.Desktop = source
+				wantSize, shapeSize := image.Pt(16, 8), image.Pt(2, 2)
+				if tc.viewport {
+					capture, err := engine.Open(ctx, startupCursorProvider{source}, desktop.Spec{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer capture.Close()
+					shapeSize = image.Pt(1, 1)
+					if tc.scaled {
+						view = capture.AttachScaledViewport(false)
+						wantSize = image.Pt(8, 4)
+						if err := view.(desktop.OutputSizer).SetOutputSize(ctx, 50, image.Point{}); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						wantSize = image.Pt(8, 8)
+						view, err = capture.AttachViewport(false, wantSize)
+						if err != nil {
+							t.Fatal(err)
+						}
+					}
+					defer view.Close()
+				}
+				srv := NewServer(view, ServerConfig{TrustedStream: true})
+				if tc.permanent {
+					// Check the watcher itself exits, rather than waiting on a nil channel.
+					stopped := make(chan struct{})
+					go func() { srv.watchCursor(ctx, nil, cancel); close(stopped) }()
+					synctest.Wait()
+					select {
+					case <-stopped:
+					default:
+						t.Fatal("watcher did not exit for a permanent error")
+					}
+				}
+				a, b := net.Pipe()
+				done := make(chan error, 1)
+				go func() { done <- srv.ServeConn(ctx, a) }()
+				defer func() { b.Close(); <-done }()
+				client, err := Connect(ctx, b, ClientConfig{TrustedStream: true, Requested: FeatureFrames | FeatureCursor})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer client.Close()
+				synctest.Wait()
+				if _, err := client.Cursor(ctx); !errors.Is(err, desktop.ErrCursorUnavailable) {
+					t.Fatalf("before first frame: %v", err)
+				}
+				select {
+				case <-client.CursorUpdates():
+					t.Fatal("notified while cursor unavailable")
+				default:
+				}
+				close(firstFrame)
+				first, err := client.NextFrame(ctx)
+				if err != nil || first.Buffer.Bounds().Size() != wantSize {
+					t.Fatalf("first frame: %v", err)
+				}
+				if tc.permanent {
+					if _, err := client.Cursor(ctx); !errors.Is(err, desktop.ErrCursorUnavailable) {
+						t.Fatal(err)
+					}
+					return
+				}
+				if !tc.viewport {
+					close(cursorReady)
+				}
+				select {
+				case <-client.CursorUpdates():
+				case <-ctx.Done():
+					t.Fatal("no cursor notification after first frame")
+				}
+				got, err := client.Cursor(ctx)
+				if err != nil || !got.Visible || got.Position != tc.position || got.Shape == nil || got.Shape.Bounds().Size() != shapeSize || got.Shape.NRGBAAt(0, 0).R != 255 {
+					t.Fatalf("cursor = %+v, err = %v", got, err)
+				}
+			})
 		})
 	}
 }

@@ -243,9 +243,9 @@ func (v *viewportView) PixelSnapshot(ctx context.Context) (frame.PixelFrame, <-c
 			next.InputGeneration = v.inputGeneration
 			v.last.InputGeneration = v.inputGeneration
 			ch = v.pixelsChanged.join(&v.mu, ch)
-			if changedGeometry {
-				v.cursorChanged.reset()
-			}
+		}
+		if changedGeometry {
+			v.cursorChanged.reset()
 		}
 		v.mu.Unlock()
 		return next, ch, nil
@@ -263,8 +263,11 @@ func (v *viewportView) CursorSnapshot(ctx context.Context) (desktop.Cursor, <-ch
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if v.closed {
+		return desktop.Cursor{}, nil, ErrClosed
+	}
 	g := v.geometry
-	if v.scalable && !v.closed {
+	if v.scalable || g == nil {
 		ch = v.cursorChanged.join(&v.mu, ch)
 	}
 	if g == nil {

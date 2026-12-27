@@ -216,7 +216,10 @@ func (t *cursorTracker) snapshot(ctx context.Context) (desktop.Cursor, <-chan st
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.current, t.changed, t.err
+	if t.err != nil {
+		return t.current, nil, t.err
+	}
+	return t.current, t.changed, nil
 }
 func (t *cursorTracker) close() {
 	t.closeOnce.Do(func() { close(t.stop); t.conn.Close(); <-t.done })

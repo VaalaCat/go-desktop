@@ -1147,9 +1147,10 @@ func (s *Server) watchCursor(ctx context.Context, sw *stream, cancel context.Can
 	for {
 		_, ch, e := src.CursorSnapshot(ctx)
 		if e != nil {
-			return
-		}
-		if sw.send(cursorChanged, 0, nil) != nil {
+			if ch == nil {
+				return
+			}
+		} else if sw.send(cursorChanged, 0, nil) != nil {
 			cancel()
 			return
 		}

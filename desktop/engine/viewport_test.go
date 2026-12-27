@@ -473,3 +473,62 @@ func TestScaledViewportClickBeforeWANFrameArrives(t *testing.T) {
 		t.Fatal(size)
 	}
 }
+
+func TestViewportCursorWaitsForFirstFrame(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		scaled bool
+		want   image.Point
+	}{
+		{name: "fixed", want: image.Pt(160, 120)},
+		{name: "scaled", scaled: true, want: image.Pt(160, 90)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			pixels, err := frame.New(640, 360, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mem, err := memory.NewOwned(pixels)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cur := desktop.Cursor{Position: image.Pt(320, 180), Visible: true, ShapeID: 7, Shape: image.NewNRGBA(image.Rect(0, 0, 20, 20))}
+			s := newSession(&provider{}, &viewportCursorFixture{Desktop: mem, cursor: cur}, desktop.Spec{}, "")
+			defer s.Close()
+			var view desktop.Desktop
+			if tc.scaled {
+				view = s.AttachScaledViewport(false)
+				err = view.(desktop.OutputSizer).SetOutputSize(ctx, 50, image.Point{})
+			} else {
+				view, err = s.AttachViewport(false, image.Pt(320, 240))
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer view.Close()
+			cursor := view.(desktop.CursorSource)
+			_, changed, err := cursor.CursorSnapshot(ctx)
+			if !errors.Is(err, desktop.ErrCursorUnavailable) || changed == nil {
+				t.Fatalf("cursor before first frame: channel=%v, err=%v", changed, err)
+			}
+			select {
+			case <-changed:
+				t.Fatal("cursor woke before the first frame")
+			default:
+			}
+			if _, _, err := desktop.ReadPixels(ctx, view); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-changed:
+			default:
+				t.Fatal("first frame did not wake cursor waiters")
+			}
+			got, _, err := cursor.CursorSnapshot(ctx)
+			if err != nil || !got.Visible || got.Position != tc.want || got.Shape == nil || got.Shape.Bounds().Size() != image.Pt(10, 10) {
+				t.Fatalf("cursor after first frame: %+v, err=%v", got, err)
+			}
+		})
+	}
+}
