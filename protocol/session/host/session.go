@@ -42,7 +42,9 @@ type Options struct {
 	// Optional reliable-lane credit ceiling and max message size.
 	PictureWindow, MaxPayload int
 	PictureBytesTarget        int
-	Preview                   native.PreviewConfig
+	// Optional color depth applied before the host requests its first picture.
+	InitialColorDepth frame.ColorDepth
+	Preview           native.PreviewConfig
 	// Explicit peer extension offers for client mode; host-owned endpoints for server mode.
 	Files, Semantic, SemanticActions        bool
 	VirtualOutputs, VirtualOutputManagement bool
@@ -198,6 +200,9 @@ const (
 )
 
 func newClient(capacity, max int, trusted bool, opt Options, mode clientMode) (*Session, error) {
+	if opt.InitialColorDepth != 0 && !opt.InitialColorDepth.Valid() {
+		return nil, native.ErrProtocol
+	}
 	if mode == clientExact && len(opt.VideoCodecs) > 0 || opt.PreviewCapacity != 0 && mode != clientHybrid && mode != clientRegion {
 		return nil, native.ErrUnsupported
 	}
@@ -205,7 +210,7 @@ func newClient(capacity, max int, trusted bool, opt Options, mode clientMode) (*
 	if e != nil {
 		return nil, e
 	}
-	features := native.FeatureFrames | native.FeatureOutputSize
+	features := native.FeatureFrames | native.FeatureOutputSize | native.FeatureColorDepth
 	video := mode == clientVideo
 	if mode == clientHybrid || mode == clientRegion {
 		features |= native.FeatureHybridVisual
@@ -261,6 +266,19 @@ func newClient(capacity, max int, trusted bool, opt Options, mode clientMode) (*
 		if (video && !c.Features().Has(native.FeatureNativeVideo)) || (!video && c.Features()&(native.FeatureHybridVisual|native.FeatureFrames) == 0) {
 			s.finish(native.ErrUnsupported)
 			return
+		}
+		if depth := opt.InitialColorDepth; depth != 0 && depth != frame.ColorDepthOriginal && c.Features().Has(native.FeatureColorDepth) {
+			timeout := opt.HandshakeTimeout
+			if timeout <= 0 {
+				timeout = 10 * time.Second
+			}
+			setup, cancel := context.WithTimeout(ctx, timeout)
+			err := c.SetColorDepth(setup, depth)
+			cancel()
+			if err != nil {
+				s.finish(err)
+				return
+			}
 		}
 		s.mu.Lock()
 		if s.status != Connecting {
@@ -544,6 +562,15 @@ func (s *Session) SetOutputSize(ctx context.Context, percent int, maxSize image.
 		return err
 	}
 	return c.SetOutputSize(ctx, percent, maxSize)
+}
+
+// SetColorDepth changes the transmitted color depth on the connected peer.
+func (s *Session) SetColorDepth(ctx context.Context, depth frame.ColorDepth) error {
+	c, err := s.sessionClient()
+	if err != nil {
+		return err
+	}
+	return c.SetColorDepth(ctx, depth)
 }
 
 // SetPictureLatency sets the picture latency objective on the connected peer.

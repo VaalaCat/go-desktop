@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"github.com/VaalaCat/go-desktop/frame"
 	"image"
 	"runtime"
 	"syscall/js"
@@ -51,7 +52,32 @@ func extensionMask(f native.Features) int {
 	}
 	return v
 }
+
+// initialColorDepth reads the optional final argument shared by native constructors.
+func initialColorDepth(a []js.Value, trailing int) (frame.ColorDepth, bool) {
+	switch len(a) {
+	case trailing:
+		return 0, true
+	case trailing + 1:
+		if !number(a[trailing]) {
+			return 0, false
+		}
+		return frame.ColorDepth(a[trailing].Int()), true
+	default:
+		return 0, false
+	}
+}
+
 func createExtendedNative(a []js.Value, lanes bool) any {
+	trailing := 10
+	if lanes {
+		trailing = 12
+	}
+	depth, ok := initialColorDepth(a, trailing)
+	if !ok {
+		return 0
+	}
+	a = a[:trailing]
 	opt, ok := optionsNative(a[3])
 	if !ok || !number(a[0]) || !number(a[1]) || a[2].Type() != js.TypeBoolean || !number(a[4]) || a[4].Int() > 3 || !number(a[6]) || !number(a[7]) || len(handles) >= 8 {
 		return 0
@@ -61,6 +87,7 @@ func createExtendedNative(a []js.Value, lanes bool) any {
 		return 0
 	}
 	opt.HandshakeTimeout = time.Duration(a[7].Int()) * time.Millisecond
+	opt.InitialColorDepth = depth
 	if !js.Global().Get("Array").Call("isArray", a[5]).Bool() {
 		return 0
 	}
@@ -74,7 +101,7 @@ func createExtendedNative(a []js.Value, lanes bool) any {
 		if !number(a[8]) || !number(a[9]) {
 			return 0
 		}
-		for _, v := range a[10:] {
+		for _, v := range a[10:12] {
 			if !number(v) {
 				return 0
 			}
@@ -95,8 +122,8 @@ func createExtendedNative(a []js.Value, lanes bool) any {
 }
 
 func bindExtensionsNative(obj js.Value) {
-	bind(obj, "createNativeExtendedClient", 10, func(a []js.Value) any { return createExtendedNative(a, false) })
-	bind(obj, "createNativeLaneClient", 12, func(a []js.Value) any { return createExtendedNative(a, true) })
+	bind(obj, "createNativeExtendedClient", -1, func(a []js.Value) any { return createExtendedNative(a, false) })
+	bind(obj, "createNativeLaneClient", -1, func(a []js.Value) any { return createExtendedNative(a, true) })
 	bind(obj, "desktopCapabilities", 1, func(a []js.Value) any {
 		s, ok := nativeGet(a)
 		if !ok {
@@ -243,6 +270,12 @@ func bindDisplayOperations(obj js.Value) {
 			return nil, errDisplayArguments
 		}
 		return nil, s.SetOutputSize(context.Background(), a[1].Int(), image.Pt(a[2].Int(), a[3].Int()))
+	})
+	bindDisplayOperation(obj, "setColorDepth", 2, func(s *nativeBrowserSession, a []js.Value) (any, error) {
+		if !number(a[1]) {
+			return nil, errDisplayArguments
+		}
+		return nil, s.SetColorDepth(context.Background(), frame.ColorDepth(a[1].Int()))
 	})
 	bindDisplayOperation(obj, "setPictureLatency", 2, func(s *nativeBrowserSession, a []js.Value) (any, error) {
 		if !number(a[1]) {

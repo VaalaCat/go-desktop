@@ -1199,6 +1199,7 @@ function mountViewer(host, root, signal, translateStatic = bindStaticLabels(root
     sendKey: (key, down) => viewer.sendKey(key, down), typeText: text => viewer.typeText(text),
     sendPointer: (x, y, buttons, wheel) => viewer.sendPointer(x, y, buttons, wheel),
     sendClipboardContent: content => canInput() && viewer.sendClipboardContent(content),
+    setColorDepth: depth => viewer.setColorDepth(depth),
     setOutputSize: (...args) => viewer.setOutputSize(...args),
     switchDisplay: id => viewer.switchDisplay(id), displayModes: id => viewer.displayModes(id),
     setDisplayMode: (id, mode) => viewer.setDisplayMode(id, mode), resizeDesktop: (w, h) => viewer.resizeDesktop(w, h),
@@ -1253,6 +1254,7 @@ export class GoDesktopViewerElement extends HTMLElement {
   resume() { return this.#ui?.resume() ?? Promise.resolve(); }
   async setQuality(quality) { return this.#mountedUI().setQuality(quality); }
   async setLatencyTarget(ms) { return this.#mountedUI().setLatencyTarget(ms); }
+  async setColorDepth(depth) { return this.#mountedUI().setColorDepth(depth); }
   async setPictureLatency(ms) { return this.#mountedUI().setPictureLatency(ms); }
   getCapabilities() { return this.#mountedUI().getCapabilities(); }
   getExtensionFeatures() { return this.#mountedUI().getExtensionFeatures(); }

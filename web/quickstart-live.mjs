@@ -389,10 +389,11 @@ try {
   assert.deepEqual(recovered.attempts, [{ abi: 1, version: recovered.version, protocol: "native", lanes: ["control"], sameVersion: true, loaded: true, aborted: false }]);
   assert(recovered.version > 0 && recovered.rawStatus === 1 && recovered.status === 2);
   assert.deepEqual(recovered.exposed, recovered.all);
-  assert.equal(recovered.exposed.length, 54);
+  assert.equal(recovered.exposed.length, 55);
+  assert(recovered.exposed.includes("setColorDepth"));
   assert(recovered.callable);
   await ready(page);
-  console.log("PASS failed Worker: real script load error, new canvases, Reconnect, factory receives actual WASM versions; all 54 client exports present; cursor notice is quiet");
+  console.log("PASS failed Worker: real script load error, new canvases, Reconnect, factory receives actual WASM versions; all 55 client exports present; cursor notice is quiet");
   const embedded = await page.evaluate(async () => {
     const { WebSocketTransport } = await import("./desktop-viewer.js");
     const element = document.createElement("go-desktop-viewer");

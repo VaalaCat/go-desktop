@@ -1,10 +1,10 @@
-export type { DesktopErrorInfo } from "./go-desktop.js";
+export type { DesktopErrorInfo, DesktopColorDepth } from "./go-desktop.js";
 export class DesktopError extends Error {
   readonly code: string;
   constructor(code: string, message: string);
 }
 export function desktopError(error: unknown, code?: string, message?: string): DesktopError;
-import type { DesktopErrorInfo, DigitizerInfo, Display, DisplayMode, GoDesktopAPI, NativeExtensionMetadata, NativeExtensionRequest, PenEvent, PenPhase, SessionState, TouchFrame, VideoCodec } from "./go-desktop.js";
+import type { DesktopErrorInfo, DesktopColorDepth, DigitizerInfo, Display, DisplayMode, GoDesktopAPI, NativeExtensionMetadata, NativeExtensionRequest, PenEvent, PenPhase, SessionState, TouchFrame, VideoCodec } from "./go-desktop.js";
 export type TransportLane = "control" | "picture" | "preview";
 export interface DesktopTransport {
   readonly lanes: readonly TransportLane[];
@@ -54,7 +54,7 @@ export interface DesktopCapabilities {
   bits: number;
   input: boolean; physicalKeys: boolean; textInput: boolean; clipboard: boolean; cursor: boolean;
   displays: boolean; displayManagement: boolean; jpeg: boolean; resize: boolean; outputSize: boolean;
-  pictureLatency: boolean; picture: boolean; preview: boolean; touch: boolean; pen: boolean;
+  pictureLatency: boolean; colorDepth: boolean; picture: boolean; preview: boolean; touch: boolean; pen: boolean;
   h264: boolean; h265: boolean; av1: boolean; vp8: boolean; vp9: boolean;
   files: boolean; semantic: boolean; semanticActions: boolean; virtualOutputs: boolean; virtualOutputManagement: boolean;
 }
@@ -98,6 +98,8 @@ export interface ViewerStartOptions {
   extensions?: number;
   codecs?: DesktopCodecs;
   quality?: DesktopQuality;
+  /** Native Session only; set before requesting the first picture if supported. Defaults to 32. */
+  initialColorDepth?: DesktopColorDepth;
   pictureCapacity?: number;
   password?: string;
   /** Explicitly trusted local stream only; default false. */
@@ -174,6 +176,7 @@ export class DesktopViewer extends EventTarget {
   setOutputSize(percent: number, maxWidth?: number, maxHeight?: number): Promise<void>;
   setLatencyTarget(ms: number): Promise<void>;
   setPictureLatency(ms: number): Promise<void>;
+  setColorDepth(depth: DesktopColorDepth): Promise<void>;
   capturePNG(): Promise<Blob>;
   stop(): void;
   destroy(): void;

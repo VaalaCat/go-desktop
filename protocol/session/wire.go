@@ -88,10 +88,11 @@ const (
 	FeatureExtendedPictureCredit Features = 1 << 38
 	FeatureOutputSize            Features = 1 << 39
 	FeaturePictureLatency        Features = 1 << 40
+	FeatureColorDepth            Features = 1 << 41
 	// Independently negotiated native digitizer capabilities.
 	FeatureTouch Features = 1 << 48
 	FeaturePen   Features = 1 << 49
-	allFeatures           = FeatureFrames | FeatureInput | FeaturePhysicalKeys | FeatureTypeText | FeatureClipboard | FeatureCursor | FeatureDisplays | FeatureDisplayManagement | FeatureNativeVideo | FeatureFrameGradient | FeatureFrameCopy | FeatureFrameFill | FeatureHybridVisual | FeatureRegionVisual | FeatureFrameSparse | FeatureFramePalette | FeatureRetainedExact | FeatureRankPalette | FeatureFrameAnchor | FeatureTextAtlas | FeatureResidualANS | codecFeatures | FeatureFileClipboard | FeatureSemantic | FeatureSemanticActions | FeatureVirtualOutputs | FeatureVirtualOutputManagement | FeatureVisualRaster | FeatureResize | FeatureTemporalANS | FeatureTouch | FeaturePen | FeatureAnchorSpans | FeatureSparseRuns | FeaturePictureLane | FeaturePreviewLane | FeatureExtendedPictureCredit | FeatureOutputSize | FeaturePictureLatency
+	allFeatures           = FeatureFrames | FeatureInput | FeaturePhysicalKeys | FeatureTypeText | FeatureClipboard | FeatureCursor | FeatureDisplays | FeatureDisplayManagement | FeatureNativeVideo | FeatureFrameGradient | FeatureFrameCopy | FeatureFrameFill | FeatureHybridVisual | FeatureRegionVisual | FeatureFrameSparse | FeatureFramePalette | FeatureRetainedExact | FeatureRankPalette | FeatureFrameAnchor | FeatureTextAtlas | FeatureResidualANS | codecFeatures | FeatureFileClipboard | FeatureSemantic | FeatureSemanticActions | FeatureVirtualOutputs | FeatureVirtualOutputManagement | FeatureVisualRaster | FeatureResize | FeatureTemporalANS | FeatureTouch | FeaturePen | FeatureAnchorSpans | FeatureSparseRuns | FeaturePictureLane | FeaturePreviewLane | FeatureExtendedPictureCredit | FeatureOutputSize | FeaturePictureLatency | FeatureColorDepth
 )
 
 func (f Features) Has(k Features) bool { return f&k == k }
@@ -139,6 +140,7 @@ const (
 	resizeDesktop      kind = 39
 	setOutputSize      kind = 40
 	setPictureLatency  kind = 41
+	setColorDepth      kind = 42
 	getDigitizer       kind = 64
 	touch              kind = 65
 	pen                kind = 66

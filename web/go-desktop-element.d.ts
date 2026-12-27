@@ -1,3 +1,4 @@
+import type { DesktopColorDepth } from "./go-desktop.js";
 import type { DesktopCapabilities, DesktopClipboardContent, DesktopClipboardEvent, DesktopExtensionEvent, DesktopExtensionResult, DesktopCodecs, DesktopQuality, DesktopTransport, DesktopWasmClientAPI, DesktopWasmOptions, ViewerStartOptions, ViewerState, ViewerStats } from "./desktop-viewer.js";
 import type { DesktopErrorInfo, DigitizerInfo, Display, DisplayMode, NativeExtensionRequest, PenEvent, SessionState, TouchFrame } from "./go-desktop.js";
 
@@ -45,6 +46,7 @@ export class GoDesktopViewerElement extends HTMLElement {
   getStatus(): Promise<SessionState | null>;
   /** Client-only ABI on the main thread. Raw handles are independent of this element's connection. */
   getWasmClientAPI(options?: DesktopWasmOptions): Promise<DesktopWasmClientAPI>;
+  /** Pass initialColorDepth to choose Native Session colors before the first picture. */
   connect(options?: ViewerStartOptions): Promise<void>;
   disconnect(): void;
   pause(): void;
@@ -53,6 +55,7 @@ export class GoDesktopViewerElement extends HTMLElement {
   setQuality(quality: DesktopQuality): Promise<void>;
   setLatencyTarget(milliseconds: number): Promise<void>;
   setPictureLatency(milliseconds: number): Promise<void>;
+  setColorDepth(depth: DesktopColorDepth): Promise<void>;
   setOutputSize(percent: number, maxWidth?: number, maxHeight?: number): Promise<void>;
   setCodecs(codecs: DesktopCodecs): Promise<void>;
   setZoom(zoom: "fit" | "1:1" | `${number}%` | number): void;

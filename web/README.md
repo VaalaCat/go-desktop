@@ -233,7 +233,7 @@ viewer accepted the input for sending, not that the remote app handled it.
 ### Use the low-level WASM client
 
 `await viewer.getWasmClientAPI(options?)` (also available on a mounted element)
-returns a read-only `DesktopWasmClientAPI` with all 54 client-side WASM exports
+returns a read-only `DesktopWasmClientAPI` with all 55 client-side WASM exports
 on the calling thread, separate from the viewer's Worker. Optional parameters
 are `{ wasmURL, runtimeURL, api }`. Raw session handles created through this
 API are independent of the viewer's connection; register `onChange(handle, fn)`

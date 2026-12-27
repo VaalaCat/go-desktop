@@ -3,8 +3,8 @@ module github.com/VaalaCat/go-desktop/accessibility/sessionbridge
 go 1.27.1
 
 require (
-	github.com/VaalaCat/go-desktop v0.2.1
-	github.com/VaalaCat/go-desktop/accessibility v0.2.1
+	github.com/VaalaCat/go-desktop v0.2.2
+	github.com/VaalaCat/go-desktop/accessibility v0.2.2
 	github.com/godbus/dbus/v5 v5.2.2
 )
 

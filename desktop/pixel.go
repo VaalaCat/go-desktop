@@ -21,6 +21,11 @@ type OutputSizer interface {
 	SetOutputSize(ctx context.Context, percent int, maxSize image.Point) error
 }
 
+// ColorDepthSetter changes the color depth of the transmitted view, not the source.
+type ColorDepthSetter interface {
+	SetColorDepth(ctx context.Context, depth frame.ColorDepth) error
+}
+
 // ReadPixels uses the optional immutable pixel view, or adapts a conventional
 // Source without allocating another pixel buffer.
 func ReadPixels(ctx context.Context, source Source) (frame.PixelFrame, <-chan struct{}, error) {

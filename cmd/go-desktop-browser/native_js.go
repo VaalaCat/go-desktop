@@ -84,11 +84,16 @@ func bindNative(obj js.Value) {
 	bindDigitizerNative(obj)
 	bindModernNative(obj)
 	bindNativeLanes(obj)
-	bind(obj, "createNativeClient", 4, func(a []js.Value) any {
+	bind(obj, "createNativeClient", -1, func(a []js.Value) any {
+		depth, ok := initialColorDepth(a, 4)
+		if !ok {
+			return 0
+		}
 		opt, ok := optionsNative(a[3])
 		if !ok || !number(a[0]) || !number(a[1]) || a[2].Type() != js.TypeBoolean || len(handles) >= 8 {
 			return 0
 		}
+		opt.InitialColorDepth = depth
 		return createNative(native.NewClient(a[0].Int(), a[1].Int(), a[2].Bool(), opt))
 	})
 	bind(obj, "createNativeVideoClient", 4, func(a []js.Value) any {

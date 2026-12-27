@@ -1,3 +1,4 @@
+export type DesktopColorDepth = 32 | 16 | 8 | 4;
 /** Transport-neutral browser binding. Buffers contain bytes of the explicitly selected Session/RFB protocol, or BGRA8 pixels. */
 export type Status = 1 | 2 | 3 | 4;
 export interface DesktopErrorInfo { code: string; message: string }
@@ -104,7 +105,7 @@ export interface GoDesktopAPI {
  createClientWithPassword(capacity:number,maxPixels:number,password:string,options:MetadataFlags|RFBOptions):number;
  createServerWithOptions(capacity:number,maxPixels:number,width:number,height:number,allowTrustedNone:boolean,options:MetadataFlags|RFBOptions):number;
  /** Direct Session, no RFB wire. trustedStream must be true; host authenticates transport. */
- createNativeClient(capacity:number,maxPixels:number,trustedStream:boolean,flags:NativeFlags):number;
+ createNativeClient(capacity:number,maxPixels:number,trustedStream:boolean,flags:NativeFlags,initialColorDepth?:DesktopColorDepth):number;
  /** Encoded H.264, caller decodes and renders. One pending packet, not a latest-frame overwrite. */
  createNativeVideoClient(capacity:number,maxPixels:number,trustedStream:boolean,flags:NativeFlags):number;
  /** Opt-in nonempty codec set; the server selects its preferred mutual codec. */
@@ -112,11 +113,11 @@ export interface GoDesktopAPI {
  createNativeHybridClientWithCodecs(capacity:number,maxPixels:number,trusted:boolean,flags:NativeFlags,codecs:readonly VideoCodec[]):number;
  createNativeRegionClientWithCodecs(capacity:number,maxPixels:number,trusted:boolean,flags:NativeFlags,codecs:readonly VideoCodec[]):number;
  /** Empty codecs offers legacy H.264; zero timeout uses the Session default. */
- createNativeExtendedClient(capacity:number,maxPixels:number,trusted:boolean,flags:NativeFlags,mode:NativeClientMode,codecs:readonly VideoCodec[],extensions:NativeExtensionFlags,handshakeTimeoutMs:number,pictureWindow:number,pictureBytesTarget:number):number;
+ createNativeExtendedClient(capacity:number,maxPixels:number,trusted:boolean,flags:NativeFlags,mode:NativeClientMode,codecs:readonly VideoCodec[],extensions:NativeExtensionFlags,handshakeTimeoutMs:number,pictureWindow:number,pictureBytesTarget:number,initialColorDepth?:DesktopColorDepth):number;
  /** Optional transport queues. Zero picture/preview capacity preserves the
   * single stream. Host pairs and authenticates all lanes. Preview needs
   * hybrid/region and the JPEG flag. */
- createNativeLaneClient(capacity:number,maxPixels:number,trusted:boolean,flags:NativeFlags,mode:NativeClientMode,codecs:readonly VideoCodec[],extensions:NativeExtensionFlags,handshakeTimeoutMs:number,pictureCapacity:number,previewCapacity:number,pictureWindow:number,pictureBytesTarget:number):number;
+ createNativeLaneClient(capacity:number,maxPixels:number,trusted:boolean,flags:NativeFlags,mode:NativeClientMode,codecs:readonly VideoCodec[],extensions:NativeExtensionFlags,handshakeTimeoutMs:number,pictureCapacity:number,previewCapacity:number,pictureWindow:number,pictureBytesTarget:number,initialColorDepth?:DesktopColorDepth):number;
  createNativeLaneServer(capacity:number,maxPixels:number,width:number,height:number,trusted:boolean,flags:NativeFlags,pictureCapacity:number,previewCapacity:number):number;
  /** Control=0, Picture=1, Preview=2. For Preview outputReady is one datagram's length. */
  nativeLaneState(session:number,lane:0|1|2):{inputFree:number;outputReady:number;inputEnded:boolean;closed:boolean}|null;
@@ -129,7 +130,7 @@ export interface GoDesktopAPI {
  /** Negotiated Session feature bits, not the creation flags:
   * 1 input, 2 physical keys, 3 text, 4 clipboard, 5 cursor, 6 displays,
   * 7 display management, 31 JPEG, 32 resize, 39 output size, 40 picture
-   * latency. JavaScript & uses only the low
+   * latency, 41 color depth. JavaScript & uses only the low
   * 32 bits; test resize with Math.floor(caps / 2 ** 32) % 2 === 1. */
  desktopCapabilities(session:number):number;
  /** Consume one ordered update, or null until ready. Do not skip or merge updates. */
@@ -143,6 +144,7 @@ export interface GoDesktopAPI {
  setOutputSize(session:number,percent:number,maxWidth:number,maxHeight:number):Promise<void>;
  /** 0 disables the target; otherwise 25–2000 milliseconds. */
  setPictureLatency(session:number,milliseconds:number):Promise<void>;
+ setColorDepth(session:number,depth:DesktopColorDepth):Promise<void>;
  /** Consume one recoverable input, text, clipboard or cursor error. Only the most recent 32 are retained. Display promises reject separately. */
  takeOperationError(session:number):DesktopErrorInfo|null;
  nativeExtensionFeatures(session:number):NativeExtensionFlags;

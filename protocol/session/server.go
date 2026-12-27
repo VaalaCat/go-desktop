@@ -157,6 +157,9 @@ func (s *Server) features() Features {
 	if _, ok := s.Source.(desktop.OutputSizer); ok && !s.Config.NativeVideoOnly {
 		f |= FeatureOutputSize
 	}
+	if _, ok := s.Source.(desktop.ColorDepthSetter); ok && !s.Config.NativeVideoOnly && !s.Config.VideoNative {
+		f |= FeatureColorDepth
+	}
 	if s.Config.Displays != nil {
 		f |= FeatureDisplays
 		if s.Config.AllowDisplayManagement {
@@ -674,7 +677,7 @@ func (s *Server) ServeLanes(parent context.Context, streams Lanes) error {
 			}
 			continue
 		}
-		if m.id == 0 || m.k < getFrame || m.k > setPictureLatency && m.k != getDigitizer && m.k != touch && m.k != pen {
+		if m.id == 0 || m.k < getFrame || m.k > setColorDepth && m.k != getDigitizer && m.k != touch && m.k != pen {
 			return ErrProtocol
 		}
 		if isPictureRequest(m.k) {
@@ -1041,6 +1044,14 @@ func (s *Server) control(ctx context.Context, n negotiation, m message) ([]byte,
 			return nil, ErrProtocol
 		}
 		return nil, s.Source.(desktop.Resizer).Resize(ctx, image.Pt(int(w), int(h)))
+	case setColorDepth:
+		if !f.Has(FeatureColorDepth) {
+			return nil, ErrUnsupported
+		}
+		if len(m.body) != 1 || !frame.ColorDepth(m.body[0]).Valid() {
+			return nil, ErrProtocol
+		}
+		return nil, s.Source.(desktop.ColorDepthSetter).SetColorDepth(ctx, frame.ColorDepth(m.body[0]))
 	case setOutputSize:
 		if !f.Has(FeatureOutputSize) {
 			return nil, ErrUnsupported

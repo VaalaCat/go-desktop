@@ -532,3 +532,76 @@ func TestViewportCursorWaitsForFirstFrame(t *testing.T) {
 		})
 	}
 }
+
+func TestViewportSessionColorDepth(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		percent int
+	}{{"identity", 100}, {"scaled", 50}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			p := &provider{}
+			engine, err := Open(ctx, p, desktop.Spec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer engine.Close()
+			src, _ := frame.New(8, 6, 0)
+			for i := 0; i < len(src.Pix); i += 4 {
+				src.Pix[i], src.Pix[i+1], src.Pix[i+2], src.Pix[i+3] = byte(i), 128, 237, 255
+			}
+			if err = p.last.PublishOwned(src); err != nil {
+				t.Fatal(err)
+			}
+			view, other := engine.AttachScaledViewport(true), engine.AttachScaledViewport(false)
+			defer view.Close()
+			defer other.Close()
+			if err = other.(desktop.OutputSizer).SetOutputSize(ctx, tc.percent, image.Point{}); err != nil {
+				t.Fatal(err)
+			}
+			a, b := net.Pipe()
+			done := make(chan error, 1)
+			go func() { done <- session.NewServer(view, session.ServerConfig{TrustedStream: true}).ServeConn(ctx, a) }()
+			peer, err := session.Connect(ctx, b, session.ClientConfig{TrustedStream: true, Requested: session.FeatureFrames | session.FeatureColorDepth | session.FeatureOutputSize})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { peer.Close(); <-done }()
+			if !peer.Features().Has(session.FeatureColorDepth) {
+				t.Fatal("color depth not negotiated")
+			}
+			if err = peer.SetOutputSize(ctx, tc.percent, image.Point{}); err != nil {
+				t.Fatal(err)
+			}
+			original, err := peer.NextFrame(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantOriginal := bytes.Clone(original.Buffer.Pix)
+			if err = peer.SetColorDepth(ctx, 12); !errors.Is(err, session.ErrProtocol) {
+				t.Fatalf("invalid depth: %v", err)
+			}
+			for _, depth := range []frame.ColorDepth{16, 8, 4, 32} {
+				if err = peer.SetColorDepth(ctx, depth); err != nil {
+					t.Fatal(err)
+				}
+				update, err := peer.NextFrame(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want, err := depth.ReduceColors(original.Buffer)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if update.DamageBase != 0 || update.Buffer.Bounds() != original.Buffer.Bounds() || !bytes.Equal(update.Buffer.Pix, (frame.PixelFrame{Buffer: want}).Materialize().Buffer.Pix) {
+					t.Fatalf("depth %d did not replace the whole frame", depth)
+				}
+				untouched, _, err := desktop.ReadPixels(ctx, other)
+				if err != nil || !bytes.Equal(untouched.Materialize().Buffer.Pix, wantOriginal) {
+					t.Fatalf("depth %d affected the other viewport: %v", depth, err)
+				}
+			}
+		})
+	}
+}

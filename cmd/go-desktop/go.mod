@@ -3,10 +3,10 @@ module github.com/VaalaCat/go-desktop/cmd/go-desktop
 go 1.27.4
 
 require (
-	github.com/VaalaCat/go-desktop v0.2.1
-	github.com/VaalaCat/go-desktop/codec/h264/hwcodec v0.2.1
-	github.com/VaalaCat/go-desktop/codec/video/hwcodec v0.2.1
-	github.com/VaalaCat/go-desktop/protocol/rdp v0.2.1
+	github.com/VaalaCat/go-desktop v0.2.2
+	github.com/VaalaCat/go-desktop/codec/h264/hwcodec v0.2.2
+	github.com/VaalaCat/go-desktop/codec/video/hwcodec v0.2.2
+	github.com/VaalaCat/go-desktop/protocol/rdp v0.2.2
 	github.com/coder/websocket v1.8.17
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/pflag v1.0.9

@@ -721,3 +721,57 @@ func TestOnChangeDeliversOperationErrorAndTerminalState(t *testing.T) {
 		}
 	})
 }
+
+func TestInitialColorDepthBeforeFirstPicture(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		depth     frame.ColorDepth
+		supported bool
+		want      [4]byte
+	}{
+		{"original", frame.ColorDepthOriginal, true, [4]byte{122, 128, 237, 255}},
+		{"remembered", frame.ColorDepthOffice, true, [4]byte{102, 153, 255, 255}},
+		{"unsupported", frame.ColorDepthOffice, false, [4]byte{122, 128, 237, 255}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, _ := frame.New(32, 24, 0)
+			for i := 0; i < len(b.Pix); i += 4 {
+				copy(b.Pix[i:], []byte{122, 128, 237, 255})
+			}
+			d, err := memory.NewOwned(b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer d.Close()
+			var source desktop.Source = d
+			if tc.supported {
+				source = hostColorSource{d, b}
+			}
+			peer := serveHostPeer(t, 1<<16, source, native.ServerConfig{})
+			client, err := NewClient(1<<16, 1000, true, Options{InitialColorDepth: tc.depth})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			pumpHost(t, peer, client, func() bool { return client.FrameInfo().Sequence != 0 })
+			pixels := make([]byte, len(b.Pix))
+			info, err := client.CopyFrame(pixels)
+			if err != nil || [4]byte(pixels) != tc.want {
+				t.Fatalf("first picture: sequence=%d pixel=%v err=%v", info.Sequence, pixels[:4], err)
+			}
+		})
+	}
+}
+
+type hostColorSource struct {
+	*memory.Desktop
+	original *frame.Buffer
+}
+
+func (s hostColorSource) SetColorDepth(_ context.Context, depth frame.ColorDepth) error {
+	pixels, err := depth.ReduceColors(s.original)
+	if err != nil {
+		return err
+	}
+	return s.PublishOwned((frame.PixelFrame{Buffer: pixels}).Materialize().Buffer)
+}

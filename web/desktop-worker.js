@@ -65,7 +65,8 @@
         run.handle = api.createNativeLaneClient(options.capacity, options.maxPixels, true,
           Number(options.cursor) | (options.clipboard ? 2 : 0) | (options.enableInput ? 4 : 0) | 8 | 16 | 32,
           3, selected, options.extensions ?? 31, options.timeoutMs,
-          run.lanes.includes("picture") ? options.pictureCapacity : 0, run.lanes.includes("preview") ? 8192 : 0, 8, 256 * 1024);
+          run.lanes.includes("picture") ? options.pictureCapacity : 0, run.lanes.includes("preview") ? 8192 : 0, 8, 256 * 1024,
+          ...(options.initialColorDepth ? [options.initialColorDepth] : []));
         emit(run, { kind: "codecs", codecs: supported });
       } else {
         const { cursor, clipboard, continuousUpdates, jpegQuality, capacity, maxPixels, password } = options;

@@ -65,7 +65,7 @@ const wasmClientExports = [
   "createNativeClient", "createNativeVideoClient", "createNativeVideoClientWithCodecs", "createNativeHybridClientWithCodecs",
   "createNativeRegionClientWithCodecs", "createNativeExtendedClient", "createNativeLaneClient", "createNativeHybridClient",
   "createNativeRegionClient", "nativeLaneState", "feedNativeLane", "drainNativeLane", "endNativeLane", "desktopCapabilities", "nextVisual",
-  "listDisplays", "displayModes", "setDisplayMode", "switchDisplay", "resizeDesktop", "setOutputSize", "setPictureLatency",
+  "listDisplays", "displayModes", "setDisplayMode", "switchDisplay", "resizeDesktop", "setOutputSize", "setPictureLatency", "setColorDepth",
   "takeOperationError", "nativeExtensionFeatures", "beginNativeExtension", "takeNativeExtension", "sendPhysicalKey", "typeText",
   "nativeDigitizer", "sendTouchFrame", "sendPenEvent", "sendClipboardContent", "nativeClipboardSnapshot", "cursorInfo", "copyCursorSnapshot",
   "clipboardSnapshot", "close", "endInput", "status", "feed", "drain", "frameInfo", "copyFrame", "copyFrameSnapshot", "copyFrameDelta",
@@ -599,6 +599,9 @@ export class DesktopViewer extends EventTarget {
       throw new DesktopError("invalid-argument", "Enter a VNC password, or explicitly allow a local trusted demo");
     if (password && (typeof password !== "string" || new TextEncoder().encode(password).length > 8 || password.includes("\0")))
       throw new DesktopError("invalid-argument", "VNC password must be 1–8 non-NUL bytes");
+    const { initialColorDepth } = options;
+    if (initialColorDepth !== undefined && ![32, 16, 8, 4].includes(initialColorDepth))
+      throw new DesktopError("invalid-argument", "Invalid initial color depth");
     const jpegQuality = options.jpegQuality ?? 0;
     if (!integer(options.videoDecodeTimeoutMs ?? 5000, 1, 120000)) throw new DesktopError("invalid-argument", "Invalid video decode timeout");
     if (!Number.isInteger(jpegQuality) || jpegQuality<0 || jpegQuality>100 || (jpegQuality>0 && protocol!=="rfb"))
@@ -645,7 +648,8 @@ export class DesktopViewer extends EventTarget {
         : (flags | (continuousUpdates ? 4 : 0));
       if (protocol === "native") {
         // Native input is negotiated only if explicitly requested by the host.
-        run.id = run.api.createNativeClient(capacity, maxPixels, true, flags | (options.enableInput === true ? 4 : 0));
+        const nativeFlags = flags | (options.enableInput === true ? 4 : 0);
+        run.id = run.api.createNativeClient(capacity, maxPixels, true, nativeFlags, ...(initialColorDepth ? [initialColorDepth] : []));
       } else if (password) {
         if (typeof run.api.createClientWithPassword !== "function") throw new DesktopError("unsupported", "This WASM build lacks authenticated RFB support");
         run.id = run.api.createClientWithPassword(capacity, maxPixels, password, rfbOptions);
@@ -849,7 +853,7 @@ export class DesktopViewer extends EventTarget {
         this.#post(run, { kind: "startSession", options: {
           ...runtimeOptions, protocol, lanes: [...lanes], socketOptions,
           codecs: codecs === "auto" || codecs === "none" ? codecs : typeof codecs === "string" ? codecs.split(",") : codecs,
-          capacity, pictureCapacity, maxPixels, timeoutMs, clipboard, enableInput, extensions, forwardTouchPressure, cursor: !!this.#cursor,
+          capacity, pictureCapacity, maxPixels, timeoutMs, clipboard, enableInput, extensions, initialColorDepth: options.initialColorDepth, forwardTouchPressure, cursor: !!this.#cursor,
           password, jpegQuality, continuousUpdates, maxQueuedBytes, videoDecodeTimeoutMs: options.videoDecodeTimeoutMs ?? 5000,
         } });
         run.transport?.onData((lane, bytes) => {
@@ -1013,7 +1017,7 @@ export class DesktopViewer extends EventTarget {
     const fields = { input: 1, physicalKeys: 2, textInput: 3, clipboard: 4, cursor: 5, displays: 6, displayManagement: 7,
       h264: 21, h265: 22, av1: 23, vp8: 24, vp9: 25, files: 26, semantic: 27, semanticActions: 28,
       virtualOutputs: 29, virtualOutputManagement: 30, jpeg: 31, resize: 32, picture: 36, preview: 37,
-      outputSize: 39, pictureLatency: 40, touch: 48, pen: 49 };
+      outputSize: 39, pictureLatency: 40, colorDepth: 41, touch: 48, pen: 49 };
     return { bits, ...Object.fromEntries(Object.entries(fields).map(([name, bit]) => [name, hasFeature(bits, 2 ** bit)])) };
   }
   getExtensionFeatures() { return this.#run?.extensionFeatures ?? 0; }
@@ -1057,6 +1061,12 @@ export class DesktopViewer extends EventTarget {
   resizeDesktop(width, height) { this.#cancelWorkerTouches(); return this.#request("resizeDesktop", width, height); }
   setOutputSize(percent, maxWidth = 0, maxHeight = 0) { return this.#request("setOutputSize", percent, maxWidth, maxHeight); }
   setPictureLatency(milliseconds) { return this.#request("setPictureLatency", milliseconds); }
+  setColorDepth(depth) {
+    if (![32, 16, 8, 4].includes(depth)) return Promise.reject(new DesktopError("invalid-argument", "Invalid color depth"));
+    const run = this.#run;
+    if (run?.ready && this.getCapabilities().colorDepth) run.opts = { ...run.opts, initialColorDepth: depth };
+    return this.#request("setColorDepth", depth);
+  }
   setLatencyTarget(milliseconds) { return this.setPictureLatency(milliseconds); }
   getDigitizerInfo() {
     const run = this.#run;

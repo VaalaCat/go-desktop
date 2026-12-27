@@ -1,6 +1,9 @@
 # Changelog
 
 ## [Unreleased]
+## [v0.2.2] - 2026-12-27
+
+- Added Native Session color depth presets (32, 16, 8, and 4 bits), configurable before the first frame and exposed by the browser SDK.
 
 ## [v0.2.1] - 2026-12-27
 

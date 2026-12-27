@@ -25,7 +25,7 @@ func (s *Session) AttachViewport(allowInput bool, size image.Point) (desktop.Des
 }
 
 // AttachScaledViewport starts at the original size and implements
-// desktop.OutputSizer for live changes. A controlled view also accepts
+// desktop.OutputSizer and desktop.ColorDepthSetter for live changes. A controlled view also accepts
 // resize requests in real source pixels.
 func (s *Session) AttachScaledViewport(allowInput bool) desktop.Desktop {
 	return s.attachViewport(allowInput, image.Point{}, true)
@@ -33,7 +33,7 @@ func (s *Session) AttachScaledViewport(allowInput bool) desktop.Desktop {
 
 func (s *Session) attachViewport(allowInput bool, size image.Point, scalable bool) desktop.Desktop {
 	base := s.Attach(allowInput)
-	v := &viewportView{size: size, scalable: scalable, percent: 100}
+	v := &viewportView{size: size, scalable: scalable, percent: 100, colorDepth: frame.ColorDepthOriginal}
 	if c, ok := base.(*controlledView); ok {
 		v.base = c.view
 		control := &viewportController{viewportView: v, control: c}
@@ -106,6 +106,7 @@ type viewportView struct {
 	scalable                              bool
 	percent                               int
 	maxSize                               image.Point
+	colorDepth                            frame.ColorDepth
 	revision, renderedRevision            uint64
 	inputGeneration                       uint64
 	pixelsChanged, cursorChanged          viewportSignal
@@ -134,6 +135,35 @@ func (v *viewportView) setOutputSize(ctx context.Context, percent int, maxSize i
 	}
 	if v.percent != percent || v.maxSize != maxSize {
 		v.percent, v.maxSize = percent, maxSize
+		v.revision++
+		v.pixelsChanged.reset()
+	}
+	return nil
+}
+
+// SetColorDepth changes the attached picture's colors without modifying the capture.
+func (v *scaledViewportView) SetColorDepth(ctx context.Context, depth frame.ColorDepth) error {
+	return v.setColorDepth(ctx, depth)
+}
+
+func (v *scaledViewportController) SetColorDepth(ctx context.Context, depth frame.ColorDepth) error {
+	return v.setColorDepth(ctx, depth)
+}
+
+func (v *viewportView) setColorDepth(ctx context.Context, depth frame.ColorDepth) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !depth.Valid() {
+		return fmt.Errorf("engine: invalid color depth %d", depth)
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.closed {
+		return ErrClosed
+	}
+	if v.colorDepth != depth {
+		v.colorDepth = depth
 		v.revision++
 		v.pixelsChanged.reset()
 	}
@@ -174,7 +204,7 @@ func (v *viewportView) PixelSnapshot(ctx context.Context) (frame.PixelFrame, <-c
 			return frame.PixelFrame{}, ch, ErrClosed
 		}
 		previous, geometry, raw, gen := v.last, v.geometry, v.rawSequence, v.rawGeneration
-		percent, maxSize, revision := v.percent, v.maxSize, v.revision
+		percent, maxSize, revision, depth := v.percent, v.maxSize, v.revision, v.colorDepth
 		reconfigured := revision != v.renderedRevision
 		if !reconfigured && f.Sequence == raw && previous.Buffer != nil {
 			if v.scalable {
@@ -202,6 +232,12 @@ func (v *viewportView) PixelSnapshot(ctx context.Context) (frame.PixelFrame, <-c
 			b, e := v.base.s.viewportCache.render(ctx, geometry, f)
 			if e != nil {
 				return frame.PixelFrame{}, ch, e
+			}
+			if depth != frame.ColorDepthOriginal {
+				b, e = depth.ReduceColors(b)
+				if e != nil {
+					return frame.PixelFrame{}, ch, e
+				}
 			}
 			next = frame.PixelFrame{Buffer: b, Time: f.Time, Sequence: previous.Sequence + 1, Generation: previous.Generation}
 			if changedGeometry {

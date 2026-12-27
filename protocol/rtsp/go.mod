@@ -18,9 +18,9 @@ require (
 )
 
 require (
-	github.com/VaalaCat/go-desktop v0.2.1
-	github.com/VaalaCat/go-desktop/media/mpegts v0.2.1
-	github.com/VaalaCat/go-desktop/protocol/onvif v0.2.1
+	github.com/VaalaCat/go-desktop v0.2.2
+	github.com/VaalaCat/go-desktop/media/mpegts v0.2.2
+	github.com/VaalaCat/go-desktop/protocol/onvif v0.2.2
 	github.com/bluenviron/gortsplib/v5 v5.8.0
 	github.com/bluenviron/mediacommon/v2 v2.11.0
 	github.com/pion/rtp v1.10.6

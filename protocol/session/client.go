@@ -826,6 +826,15 @@ func (c *Client) SetOutputSize(ctx context.Context, percent int, maxSize image.P
 	return err
 }
 
+// SetColorDepth requests a color depth for the transmitted view.
+func (c *Client) SetColorDepth(ctx context.Context, depth frame.ColorDepth) error {
+	if !depth.Valid() {
+		return ErrProtocol
+	}
+	_, err := c.call(ctx, FeatureColorDepth, setColorDepth, []byte{byte(depth)})
+	return err
+}
+
 // SetPictureLatency changes the peer's picture latency objective. Zero
 // disables it, and nonzero targets must be between 25 ms and 2 s.
 func (c *Client) SetPictureLatency(ctx context.Context, target time.Duration) error {
