@@ -1,6 +1,13 @@
 # Changelog
 
 ## [Unreleased]
+
+## [v0.3.0] - 2027-01-01
+
+- Improved remote desktop responsiveness on slow links with optional previews, visual pause and resume, and video-to-raster transitions for compatible clients.
+- Added precise scrolling, browser clipboard writes and presentation feedback, and improved local X11 capture fallback.
+- Improved Android H.264 decoding latency and added protocol diagnostics that identify failed checks without logging payloads.
+
 ## [v0.2.2] - 2026-12-27
 
 - Added Native Session color depth presets (32, 16, 8, and 4 bits), configurable before the first frame and exposed by the browser SDK.

@@ -9,8 +9,8 @@ require (
 )
 
 require (
-	github.com/VaalaCat/go-desktop v0.2.2
-	github.com/VaalaCat/go-desktop/codec/h264/hwcodec v0.2.2
+	github.com/VaalaCat/go-desktop v0.3.0
+	github.com/VaalaCat/go-desktop/codec/h264/hwcodec v0.3.0
 	github.com/shibukawa/hwmediacodec v0.6.0
 	github.com/shibukawa/hwmediacodec/mediaformat v0.1.0
 )

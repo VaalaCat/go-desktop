@@ -19,17 +19,17 @@ use (
 // The candidate versions are not published yet. Local replacements are
 // workspace-only; consumers of tagged modules never inherit them.
 replace (
-	github.com/VaalaCat/go-desktop v0.2.2 => .
-	github.com/VaalaCat/go-desktop/accessibility v0.2.2 => ./accessibility
-	github.com/VaalaCat/go-desktop/accessibility/sessionbridge v0.2.2 => ./accessibility/sessionbridge
-	github.com/VaalaCat/go-desktop/cmd/go-desktop v0.2.2 => ./cmd/go-desktop
-	github.com/VaalaCat/go-desktop/codec/h264/hwcodec v0.2.2 => ./codec/h264/hwcodec
-	github.com/VaalaCat/go-desktop/codec/video/hwcodec v0.2.2 => ./codec/video/hwcodec
-	github.com/VaalaCat/go-desktop/examples/scrcpy-decode v0.2.2 => ./examples/scrcpy-decode
-	github.com/VaalaCat/go-desktop/idl/pb v0.2.2 => ./idl/pb
-	github.com/VaalaCat/go-desktop/media/mpegts v0.2.2 => ./media/mpegts
-	github.com/VaalaCat/go-desktop/protocol/onvif v0.2.2 => ./protocol/onvif
-	github.com/VaalaCat/go-desktop/protocol/rdp v0.2.2 => ./protocol/rdp
-	github.com/VaalaCat/go-desktop/protocol/rtsp v0.2.2 => ./protocol/rtsp
-	github.com/VaalaCat/go-desktop/protocol/scrcpy v0.2.2 => ./protocol/scrcpy
+	github.com/VaalaCat/go-desktop v0.3.0 => .
+	github.com/VaalaCat/go-desktop/accessibility v0.3.0 => ./accessibility
+	github.com/VaalaCat/go-desktop/accessibility/sessionbridge v0.3.0 => ./accessibility/sessionbridge
+	github.com/VaalaCat/go-desktop/cmd/go-desktop v0.3.0 => ./cmd/go-desktop
+	github.com/VaalaCat/go-desktop/codec/h264/hwcodec v0.3.0 => ./codec/h264/hwcodec
+	github.com/VaalaCat/go-desktop/codec/video/hwcodec v0.3.0 => ./codec/video/hwcodec
+	github.com/VaalaCat/go-desktop/examples/scrcpy-decode v0.3.0 => ./examples/scrcpy-decode
+	github.com/VaalaCat/go-desktop/idl/pb v0.3.0 => ./idl/pb
+	github.com/VaalaCat/go-desktop/media/mpegts v0.3.0 => ./media/mpegts
+	github.com/VaalaCat/go-desktop/protocol/onvif v0.3.0 => ./protocol/onvif
+	github.com/VaalaCat/go-desktop/protocol/rdp v0.3.0 => ./protocol/rdp
+	github.com/VaalaCat/go-desktop/protocol/rtsp v0.3.0 => ./protocol/rtsp
+	github.com/VaalaCat/go-desktop/protocol/scrcpy v0.3.0 => ./protocol/scrcpy
 )
