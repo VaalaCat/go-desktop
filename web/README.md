@@ -15,7 +15,7 @@ go-desktop serve --synthetic --http 127.0.0.1:6080 --vnc-listen='' --rdp-listen=
 ```
 
 Open <http://127.0.0.1:6080>. The page discovers the server through `GET /api/info`
-and connects over Native Session (`/session` with an optional independent JPEG
+and connects over Native Session (`/session` with an optional independent raster
 preview on `/session/preview`). It connects automatically without a password
 or shows a login card when one is configured. Native sign-in posts the password
 to `/api/auth`, which issues a session cookie and a token. The component pairs
@@ -180,7 +180,11 @@ call `start()` with the same connection options. For Native Session pass
 `allowTrustedNone: true` only after authorizing the transport; it is not an
 authentication mechanism. Call `setInputEnabled(true)` explicitly if you want
 local control and negotiated it with `enableInput: true`. Use `stop()` for a
-restartable disconnect or `destroy()` when discarding the viewer.
+restartable disconnect or `destroy()` when discarding the viewer. When
+`getCapabilities().visualPause` is true, `setVisualPaused(true)` keeps the
+connection and last picture. After `setVisualPaused(false)`, use the returned
+resume ID to identify the next current picture (`frame`), or the confirmation
+that the retained picture is already current (`visualconfirmed`).
 
 Native Worker rendering defaults to `offscreenRender: true`: where supported,
 the Worker draws directly to a transferred `OffscreenCanvas`. Set
@@ -197,7 +201,7 @@ them with `DecompressionStream` before instantiation.
 | Feature | Use it |
 |---|---|
 | Exact and hybrid pictures | Lossless updates, region video, mixed raster, and exact recovery at rest. Video offers include H.264, H.265, AV1, VP8, and VP9, filtered by browser decoder support and peer capabilities. With no mutual video codec the session can still carry raster updates. |
-| Independent JPEG preview | Provide a preview lane to show timely pictures while reliable updates catch up. The CLI pairs `/session` and `/session/preview` with a session ID; the element manages that pairing. |
+| Independent raster preview | Provide a preview lane to show timely pictures while reliable updates catch up. The CLI pairs `/session` and `/session/preview` with a session ID; the element manages that pairing. |
 | Picture controls | Use `dynamic-size` on the element or call `setOutputSize(percent, maxWidth?, maxHeight?)` to scale transmission, not the physical display. Native **Balanced**, **Smooth**, and **Sharp** select latency targets of 120, 60, and 0 ms; zero disables the early-lossy target. Use `setLatencyTarget()` to set it directly. |
 | Displays and modes | `listDisplays()`, `switchDisplay()`, `displayModes()`, `setDisplayMode()`, and `resizeDesktop()` where the server and backend grant them. |
 | Input | Keyboard, text, pointer, and wheel through the methods below. `getDigitizerInfo()`, `sendTouchFrame()`, and `sendPenEvent()` use negotiated touch or pen support. Use `digitizerMode: "mouse"` for explicit mouse compatibility. |
@@ -230,10 +234,15 @@ viewer accepted the input for sending, not that the remote app handled it.
   `64` right. If `buttons` is omitted for a wheel pulse, the viewer preserves
   the currently held buttons.
 
+On `DesktopViewer`, `await viewer.setClipboardContent({ text, png })` waits for
+an opted-in Native Session peer to accept the clipboard. The promise rejects
+on errors and disconnects. The existing `sendClipboardContent` still reports
+queue acceptance only.
+
 ### Use the low-level WASM client
 
 `await viewer.getWasmClientAPI(options?)` (also available on a mounted element)
-returns a read-only `DesktopWasmClientAPI` with all 55 client-side WASM exports
+returns a read-only `DesktopWasmClientAPI` with the client-side WASM exports
 on the calling thread, separate from the viewer's Worker. Optional parameters
 are `{ wasmURL, runtimeURL, api }`. Raw session handles created through this
 API are independent of the viewer's connection; register `onChange(handle, fn)`

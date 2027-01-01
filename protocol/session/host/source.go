@@ -27,9 +27,10 @@ const (
 // The host owns PNG and may retain it after dequeue.
 type InputEvent struct {
 	desktop.Event
-	PNG        []byte
-	TouchFrame *desktop.TouchFrame
-	PenEvent   *desktop.PenEvent
+	PNG            []byte
+	clipboardReply chan error
+	TouchFrame     *desktop.TouchFrame
+	PenEvent       *desktop.PenEvent
 }
 
 func (e InputEvent) size() int {
@@ -55,6 +56,7 @@ type source struct {
 	inputWake                                     chan<- struct{}
 	eventBytes                                    int
 	closed                                        bool
+	scrollUnits                                   desktop.ScrollUnit
 }
 
 func newSource(b *frame.Buffer, wake chan<- struct{}) *source {
@@ -194,3 +196,5 @@ func (s cursorSource) CursorSnapshot(ctx context.Context) (desktop.Cursor, <-cha
 	}
 	return s.cursor, s.cursorChanged, nil
 }
+
+func (s *source) ScrollCapabilities() desktop.ScrollUnit { return s.scrollUnits }

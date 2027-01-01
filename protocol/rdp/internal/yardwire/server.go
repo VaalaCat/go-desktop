@@ -13,11 +13,14 @@ import (
 	"io"
 	"log"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/VaalaCat/go-desktop/frame"
+	"github.com/VaalaCat/go-desktop/internal/visual"
 	safeclip "github.com/VaalaCat/go-desktop/protocol/rdp/cliprdr"
 	"github.com/VaalaCat/go-desktop/protocol/rdp/internal/rdpei"
 	"github.com/VaalaCat/go-desktop/protocol/rdp/rail"
@@ -68,6 +71,7 @@ type Server struct {
 	AVC420Factory       func(context.Context, *ConnInfo, int, int) (AVC420Encoder, error)
 	AVC444Factory       func(context.Context, *ConnInfo, int, int, bool) (AVC444Encoder, error)
 	PreferAVC444V2      bool
+	FullVideo           bool // explicit whole-picture video instead of regional composition
 	ClipboardContent    func() ContentClipboard
 	AllowImageClipboard bool
 	FileClipboard       func() *safeclip.FileExchange
@@ -143,7 +147,8 @@ type conn struct {
 	avcMode              uint16
 	avcW, avcH           int
 	avcFailed, avcActive bool
-	gfxMotion            gfxMotionPlanner // serialized planar motion search, no retained pixels
+	gfxApprox            map[image.Rectangle]time.Time // approximate client tiles, frame-worker owned
+	gfxMotion            gfxMotionPlanner              // serialized planar motion search, no retained pixels
 
 	multifragMax uint32 // client's fast-path reassembly limit
 
@@ -865,54 +870,80 @@ func (c *conn) closeAVC() {
 	c.avcActive = false
 }
 
+// encodeAVC prepares a complete access unit/pair before any graphics
+// command is emitted. A failed encoder never advances the client reference.
+func (c *conn) encodeAVC(cur *Frame, mode uint16, regions []image.Rectangle, reset bool) ([]byte, error) {
+	if c.avcMode != mode || c.avcW != cur.Width || c.avcH != cur.Height {
+		c.closeAVC()
+		c.avcMode, c.avcW, c.avcH = mode, cur.Width, cur.Height
+	}
+	reset = reset || !c.avcActive
+	switch mode {
+	case gfxCodecAVC420:
+		if c.avc == nil && c.s.AVC420Factory != nil {
+			var err error
+			c.avc, err = c.s.AVC420Factory(c.ctx, c.ci, cur.Width, cur.Height)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if c.avc != nil {
+			au, err := c.avc.Encode(cur, reset)
+			if err != nil {
+				return nil, err
+			}
+			p, err := avc420Stream(cur.Width, cur.Height, regions, au)
+			if err == nil {
+				c.avcActive = true
+			}
+			return p, err
+		}
+	case gfxCodecAVC444, gfxCodecAVC444v2:
+		if c.avc444 == nil && c.s.AVC444Factory != nil {
+			var err error
+			c.avc444, err = c.s.AVC444Factory(c.ctx, c.ci, cur.Width, cur.Height, mode == gfxCodecAVC444v2)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if c.avc444 != nil {
+			main, aux, err := c.avc444.EncodePair(cur, reset)
+			if err != nil {
+				return nil, err
+			}
+			p, err := avc444Stream(cur.Width, cur.Height, regions, main, aux)
+			if err == nil {
+				c.avcActive = true
+			}
+			return p, err
+		}
+	}
+	return nil, errors.New("rdp: negotiated AVC encoder unavailable")
+}
+
+func (c *conn) failAVC() {
+	c.avcFailed = true
+	c.closeAVC()
+	c.vlogf("gfx: AVC unavailable, using exact planar output")
+}
+
 func (c *conn) sendChangesGFX(prev, cur *Frame) error {
 	mode := c.gfx.avcCodec()
-	if mode != 0 && !c.avcFailed {
+	reset := prev == nil || prev.Width != cur.Width || prev.Height != cur.Height
+	if reset {
+		c.gfxApprox = nil
+		c.closeAVC()
+	}
+	if c.s.FullVideo && mode != 0 && !c.avcFailed {
 		if prev != nil && len(cur.Moves) == 0 && len(changedTiles(prev, cur)) == 0 {
 			return nil
 		}
-		if c.avcMode != mode || c.avcW != cur.Width || c.avcH != cur.Height {
-			c.closeAVC()
-			c.avcMode, c.avcW, c.avcH = mode, cur.Width, cur.Height
+		p, err := c.encodeAVC(cur, mode, []image.Rectangle{cur.Bounds()}, reset)
+		if err == nil {
+			return c.gfx.sendAVC(cur.Width, cur.Height, mode, p)
 		}
-		reset := prev == nil || !c.avcActive
-		var err error
-		switch mode {
-		case gfxCodecAVC420:
-			if c.avc == nil && c.s.AVC420Factory != nil {
-				c.avc, err = c.s.AVC420Factory(c.ctx, c.ci, cur.Width, cur.Height)
-			}
-			if err == nil && c.avc != nil {
-				var au []byte
-				au, err = c.avc.Encode(cur, reset)
-				if err == nil && len(au) > 0 && len(au) <= maxAVCWire {
-					c.avcActive = true
-					return c.gfx.sendAVC420(cur.Width, cur.Height, au)
-				}
-			}
-		case gfxCodecAVC444, gfxCodecAVC444v2:
-			if c.avc444 == nil && c.s.AVC444Factory != nil {
-				c.avc444, err = c.s.AVC444Factory(c.ctx, c.ci, cur.Width, cur.Height, mode == gfxCodecAVC444v2)
-			}
-			if err == nil && c.avc444 != nil {
-				var main, aux []byte
-				main, aux, err = c.avc444.EncodePair(cur, reset)
-				if err == nil && len(main) > 0 && len(aux) > 0 && len(main) <= maxAVCWire-len(aux) {
-					c.avcActive = true
-					return c.gfx.sendAVC444(cur.Width, cur.Height, mode, main, aux)
-				}
-			}
-		}
-		// Pair creation and both encodes complete before the first wire PDU.
-		// No partial video picture can become the peer's exact baseline.
-		c.avcFailed = true
-		c.closeAVC()
-		c.vlogf("gfx: AVC unavailable, falling back to full planar image")
-		prev = nil
-	}
-	if c.avcActive {
-		c.closeAVC()
-		prev = nil
+		c.failAVC()
+		prev = nil // full video never established an exact surface baseline
 	}
 
 	// GFX surfaces are XRGB, so planar data carries no alpha plane
@@ -923,7 +954,7 @@ func (c *conn) sendChangesGFX(prev, cur *Frame) error {
 	switch {
 	case c.s.exp("rfx"):
 		photo = photoRFX
-	case c.s.exp("noprog") || c.s.AVC420Factory != nil || c.s.AVC444Factory != nil:
+	case c.s.exp("noprog") || mode != 0 || c.avcFailed:
 		photo = photoPlanar
 	}
 	// Screen-to-screen copies update the same in-place surface on both
@@ -945,7 +976,7 @@ func (c *conn) sendChangesGFX(prev, cur *Frame) error {
 				}
 			}
 		}
-		if len(candidates) == 0 && photo == photoPlanar {
+		if len(candidates) == 0 {
 			// For generic sources with no damage hints the normal tile
 			// comparison already gives us exact conservative changed
 			// bounds. Keep that result if motion search is unprofitable.
@@ -953,6 +984,11 @@ func (c *conn) sendChangesGFX(prev, cur *Frame) error {
 			compared = true
 			candidates = inferGFXCopies(&c.gfxMotion, prev, cur, rects)
 			derived = len(candidates) > 0
+		}
+		var skipped bool
+		cur, candidates, skipped = c.safeGFXCopies(cur, candidates)
+		if skipped {
+			compared = false
 		}
 		for _, m := range candidates {
 			src := m.Dst.Add(m.Src.Sub(m.Dst.Min))
@@ -964,29 +1000,158 @@ func (c *conn) sendChangesGFX(prev, cur *Frame) error {
 			compared = false
 		}
 	}
+	mixed := photo != photoPlanar || mode != 0 && !c.avcFailed && !c.s.FullVideo || len(c.gfxApprox) > 0
 	if derived && len(moves) > 0 {
-		// Each ordered derived move was verified against the immutable prior
-		// surface and cannot create any new difference. Recheck only the
-		// original changed rectangles, not millions of unaffected pixels.
 		rects = refinePlanarRects(prev, cur, rects)
 		compared = true
 	}
-	if !compared {
-		if photo == photoPlanar {
-			rects = changedPlanarRects(prev, cur)
-		} else {
+	opts := gfxFrameOptions{}
+	if mixed {
+		if !compared {
 			rects = changedTiles(prev, cur)
 		}
+		rects, opts = c.planGFXRegions(prev, cur, photo, mode, rects, compared)
+	} else if !compared {
+		rects = changedPlanarRects(prev, cur)
 	}
-	if len(rects) == 0 && len(moves) == 0 {
+	if len(rects) == 0 && len(moves) == 0 && len(opts.videoPDU) == 0 {
 		return nil
 	}
-	st, err := c.gfx.sendFrame(cur, moves, rects, c.s.exp("gfxalpha"), photo)
+	st, err := c.gfx.sendFrame(cur, moves, rects, c.s.exp("gfxalpha"), photo, opts)
+	if err == nil && mixed {
+		c.commitGFXRegions(rects, st.approximate, time.Now())
+	}
 	if prev == nil {
 		c.vlogf("gfx full frame %dx%d: %d solid + %d planar + %d RemoteFX/progressive tiles, %d bytes (%.1f%% of raw 32bpp)",
 			cur.Width, cur.Height, st.solidTiles, st.planarTiles, st.rfxTiles, st.bytes, 100*float64(st.bytes)/float64(cur.Width*cur.Height*4))
 	}
 	return err
+}
+
+const gfxIdleRefinement = 300 * time.Millisecond
+
+func (c *conn) gfxApproxOverlaps(r image.Rectangle) bool {
+	for t := range c.gfxApprox {
+		if t.Overlaps(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// An ordered move batch cannot sample approximate pixels. If a source is
+// tainted, compare all destinations instead. Native dirty metadata can
+// legitimately omit a copy's destination; add it without changing the
+// platform-owned capture metadata.
+func (c *conn) safeGFXCopies(cur *Frame, candidates []Move) (*Frame, []Move, bool) {
+	for _, m := range candidates {
+		src := m.Dst.Add(m.Src.Sub(m.Dst.Min))
+		if !c.gfxApproxOverlaps(src) {
+			continue
+		}
+		if cur.DirtyValid {
+			f := *cur
+			f.Dirty = append([]image.Rectangle(nil), cur.Dirty...)
+			for _, mv := range candidates {
+				f.Dirty = append(f.Dirty, mv.Dst)
+			}
+			cur = &f
+		}
+		return cur, nil, true
+	}
+	return cur, candidates, false
+}
+
+// planGFXRegions keeps exact text/copies and video/photo updates on disjoint
+// tile coverage. An approximate tile that becomes structured, or stops
+// changing, receives a complete exact repair independently of other motion.
+func (c *conn) planGFXRegions(prev, cur *Frame, photo photoCodec, mode uint16, changed []image.Rectangle, narrowed bool) ([]image.Rectangle, gfxFrameOptions) {
+	now := time.Now()
+	opts := gfxFrameOptions{exact: make(map[image.Rectangle]bool)}
+	var exact, videoRegions []image.Rectangle
+	seen := make(map[image.Rectangle]bool, len(changed))
+	pixels := &frame.Buffer{Pix: cur.Pix, Stride: cur.Stride, Width: cur.Width, Height: cur.Height}
+	videoAllowed := prev != nil && mode != 0 && !c.avcFailed && !c.s.FullVideo
+	videoArea := 0
+	for _, candidate := range changed {
+		// Planar motion planning may already have established a tighter
+		// change bound inside this tile. Reuse it for exact content.
+		x, y := candidate.Min.X/tileSize*tileSize, candidate.Min.Y/tileSize*tileSize
+		r := image.Rect(x, y, min(x+tileSize, cur.Width), min(y+tileSize, cur.Height))
+		seen[r] = true
+		_, tainted := c.gfxApprox[r]
+		structured := visual.Classify(pixels, r) == visual.Structured
+		if videoAllowed && !structured {
+			videoRegions = append(videoRegions, r)
+			videoArea += r.Dx() * r.Dy()
+			continue
+		}
+		if structured || photo == photoPlanar {
+			if prev != nil && !tainted {
+				if narrowed {
+					r = candidate
+				} else {
+					r = tileChangedBounds(prev, cur, r)
+				}
+				if r.Empty() {
+					continue
+				}
+			}
+			opts.exact[r] = true
+		}
+		exact = append(exact, r)
+	}
+	// Stationary photos become sharp even if another region is still moving.
+	var due []image.Rectangle
+	for r, at := range c.gfxApprox {
+		if !seen[r] && now.Sub(at) >= gfxIdleRefinement {
+			due = append(due, r)
+		}
+	}
+	slices.SortFunc(due, func(a, b image.Rectangle) int {
+		if a.Min.Y != b.Min.Y {
+			return a.Min.Y - b.Min.Y
+		}
+		return a.Min.X - b.Min.X
+	})
+	for _, r := range due {
+		opts.exact[r] = true
+		exact = append(exact, r)
+	}
+	if len(videoRegions) > 0 {
+		if videoArea >= 16<<10 && len(videoRegions) <= 4096 {
+			p, err := c.encodeAVC(cur, mode, videoRegions, false)
+			if err == nil {
+				opts.videoPDU = avcSurfacePDU(cur.Width, cur.Height, mode, p)
+				opts.videoRegions = videoRegions
+			} else {
+				c.failAVC()
+			}
+		}
+		if len(opts.videoPDU) == 0 {
+			// No video commands have been published. Send complete regions
+			// exactly rather than dropping the update.
+			for _, r := range videoRegions {
+				opts.exact[r] = true
+				exact = append(exact, r)
+			}
+		}
+	}
+	return exact, opts
+}
+
+func (c *conn) commitGFXRegions(exact, approx []image.Rectangle, now time.Time) {
+	if c.gfxApprox == nil && len(approx) > 0 {
+		c.gfxApprox = make(map[image.Rectangle]time.Time)
+	}
+	// Complete tile updates (including solid fills) repair former masks.
+	// Narrow exact updates never clear a full approximate tile.
+	for _, r := range exact {
+		delete(c.gfxApprox, r)
+	}
+	for _, r := range approx {
+		c.gfxApprox[r] = now
+	}
 }
 
 func (c *conn) sendChanges(prev, cur *Frame) error {

@@ -558,3 +558,5 @@ func (d *captured) SnapshotModesCoherent() bool { return d.native != nil }
 func (d *captured) SnapshotFrame(ctx context.Context, mode frame.SnapshotMode) (frame.Snapshot, <-chan struct{}, error) {
 	return desktop.ReadLegacySnapshot(ctx, d, mode)
 }
+
+func (d *controlled) ScrollCapabilities() desktop.ScrollUnit { return desktop.ScrollPixels }

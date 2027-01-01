@@ -3,6 +3,7 @@
 package main
 
 import (
+	"image"
 	"runtime"
 	"syscall/js"
 
@@ -44,11 +45,11 @@ func createNative(s *native.Session, e error) int {
 	return create(&nativeBrowserSession{Session: s}, nil)
 }
 func optionsNative(v js.Value) (native.Options, bool) {
-	if !number(v) || v.Int() > 63 {
+	if !number(v) || v.Int() > 511 {
 		return native.Options{}, false
 	}
 	b := v.Int()
-	return native.Options{Cursor: b&1 != 0, Clipboard: b&2 != 0, Input: b&4 != 0, AllowJPEG: b&8 != 0, Displays: b&16 != 0, Resize: b&32 != 0}, true
+	return native.Options{Cursor: b&1 != 0, Clipboard: b&2 != 0, Input: b&4 != 0, AllowJPEG: b&8 != 0, Displays: b&16 != 0, Resize: b&32 != 0, ScrollUnits: desktop.ScrollUnit(b >> 6 & 3), RasterAfterVideo: b&256 != 0}, true
 }
 func nativeGet(a []js.Value) (*nativeBrowserSession, bool) {
 	h, ok := get(a)
@@ -80,6 +81,29 @@ func clipboardNative(a []js.Value) (desktop.ClipboardContent, bool) {
 	return desktop.ClipboardContent{Text: t, PNG: p}, true
 }
 func bindNative(obj js.Value) {
+	bind(obj, "sendScroll", 9, func(a []js.Value) any {
+		s, ok := nativeGet(a)
+		if !ok || !number(a[1]) || !number(a[2]) || !number(a[3]) || !number(a[6]) || !number(a[7]) || a[8].Type() != js.TypeBoolean {
+			return -1
+		}
+		for _, v := range a[4:6] {
+			if v.Type() != js.TypeNumber || v.Float() < -32767 || v.Float() > 32767 || v.Float() != float64(v.Int()) {
+				return -1
+			}
+		}
+		if a[1].Int() > 65535 || a[2].Int() > 65535 || a[3].Int() > 2 || a[6].Int() > 65535 || a[7].Int() > 65535 {
+			return -1
+		}
+		e := desktop.ScrollEvent(image.Pt(a[1].Int(), a[2].Int()), desktop.ScrollUnit(a[3].Int()), int32(a[4].Int()), int32(a[5].Int()))
+		e.FrameSize = image.Pt(a[6].Int(), a[7].Int())
+		e.ScrollEnd = a[8].Bool()
+		if err := s.SendInput(e); err != nil {
+			return inputResult(err)
+		}
+		runtime.Gosched()
+		return 0
+	})
+
 	bindExtensionsNative(obj)
 	bindDigitizerNative(obj)
 	bindModernNative(obj)
@@ -162,6 +186,25 @@ func bindNative(obj js.Value) {
 		}
 		runtime.Gosched()
 		return 0
+	})
+	bind(obj, "setClipboardContent", 3, func(a []js.Value) any {
+		s, ok := nativeGet(a)
+		v, valid := clipboardNative(a)
+		if !ok || !valid {
+			return js.Global().Get("Promise").Call("reject", jsError(desktop.ErrInvalidClipboard))
+		}
+		executor := js.FuncOf(func(_ js.Value, args []js.Value) any {
+			go func(resolve, reject js.Value) {
+				if err := s.SetClipboard(v); err != nil {
+					reject.Invoke(jsError(err))
+					return
+				}
+				resolve.Invoke()
+			}(args[0], args[1])
+			return nil
+		})
+		defer executor.Release()
+		return js.Global().Get("Promise").New(executor)
 	})
 	bind(obj, "publishClipboardContent", 3, func(a []js.Value) any {
 		s, ok := nativeGet(a)

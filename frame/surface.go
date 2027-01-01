@@ -182,6 +182,7 @@ type SurfaceFrame struct {
 	DamageBase  uint64
 	Damage      []image.Rectangle
 	DamageTrail []DamageSpan
+	Motion      MotionHints
 }
 
 // DamageSince is conservative across skipped native snapshots and never
@@ -253,10 +254,12 @@ func (s *SurfaceStore) Publish(f SurfaceFrame) error {
 	if known {
 		f.Damage = append([]image.Rectangle{}, f.Damage...)
 		f.DamageTrail = ExtendDamageTrail(old.DamageTrail, f.DamageBase, f.Sequence, f.Damage)
+		f.Motion = NewMotionHints(old.Sequence, f.Motion.Since(old.Sequence))
 	} else {
 		f.DamageBase = 0
 		f.Damage = nil
 		f.DamageTrail = nil
+		f.Motion = MotionHints{}
 	}
 	s.latest = f
 	if s.fresh != nil {

@@ -3,15 +3,28 @@ package hwcodec
 import (
 	"errors"
 	"github.com/VaalaCat/go-desktop/frame"
+	"image"
 )
 
 // nv12BGRA is explicit CPU readback conversion, not used by native surface
 // or native-region encoding. Visible dimensions may be smaller than the
 // underlying padded NV12 allocation. Pitch and plane offsets are separate.
 func nv12BGRA(yPlane, uvPlane []byte, pitch, w, h int, fullRange, bt601 bool) (*frame.Buffer, error) {
-	if w <= 0 || h <= 0 || pitch < w || pitch < ((w+1)/2)*2 || len(yPlane) < w || len(uvPlane) < ((w+1)/2)*2 ||
-		h > 1 && pitch > (len(yPlane)-w)/(h-1) || ((h+1)/2) > 1 && pitch > (len(uvPlane)-((w+1)/2)*2)/(((h+1)/2)-1) {
-		return nil, errors.New("hwcodec: NV12 readback outside plane")
+	return YUV420BGRA(yPlane, uvPlane, nil, pitch, pitch, image.Rect(0, 0, w, h), fullRange, bt601)
+}
+
+// YUV420BGRA converts a cropped NV12 (no vPlane) or I420 image to BGRA.
+func YUV420BGRA(yPlane, uPlane, vPlane []byte, pitch, chromaPitch int, crop image.Rectangle, fullRange, bt601 bool) (*frame.Buffer, error) {
+	step, vOffset := 1, 0
+	if vPlane == nil {
+		step, vOffset, vPlane = 2, 1, uPlane
+	}
+	w, h := crop.Dx(), crop.Dy()
+	chromaWidth := ((crop.Max.X + 1) / 2) * step
+	if w <= 0 || h <= 0 || crop.Min.X < 0 || crop.Min.Y < 0 || pitch < crop.Max.X || chromaPitch < chromaWidth ||
+		int64(crop.Max.Y-1)*int64(pitch)+int64(crop.Max.X) > int64(len(yPlane)) ||
+		int64((crop.Max.Y-1)/2)*int64(chromaPitch)+int64(chromaWidth) > int64(min(len(uPlane), len(vPlane))) {
+		return nil, errors.New("hwcodec: YUV420 readback outside plane")
 	}
 	out, e := frame.New(w, h, 0)
 	if e != nil {
@@ -30,12 +43,15 @@ func nv12BGRA(yPlane, uvPlane []byte, pitch, w, h int, fullRange, bt601 bool) (*
 		}
 	}
 	for y := 0; y < h; y++ {
-		cy := yPlane[y*pitch : y*pitch+w]
-		uv := uvPlane[(y/2)*pitch:]
+		start := (crop.Min.Y+y)*pitch + crop.Min.X
+		cy := yPlane[start : start+w]
+		chroma := ((crop.Min.Y + y) / 2) * chromaPitch
+		uRow, vRow := uPlane[chroma:chroma+chromaWidth], vPlane[chroma:chroma+chromaWidth]
 		row := out.Row(y, 0, w)
 		for x := 0; x < w; x++ {
 			c := max(0, int(cy[x])-yo) * yr
-			u, v := int(uv[(x/2)*2])-128, int(uv[(x/2)*2+1])-128
+			i := ((crop.Min.X + x) / 2) * step
+			u, v := int(uRow[i])-128, int(vRow[i+vOffset])-128
 			j := x * 4
 			row[j], row[j+1], row[j+2], row[j+3] = clip((c+bu*u+128)>>8), clip((c-gu*u-gv*v+128)>>8), clip((c+rv*v+128)>>8), 255
 		}

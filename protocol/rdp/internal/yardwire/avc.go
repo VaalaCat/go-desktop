@@ -4,6 +4,7 @@ package rdp
 import (
 	"encoding/binary"
 	"fmt"
+	"image"
 	"time"
 )
 
@@ -30,71 +31,53 @@ func (g *gfxHandler) avcCodec() uint16 {
 	return g.avcMode
 }
 
-func avc420Stream(w, h int, au []byte) ([]byte, error) {
-	if w <= 0 || h <= 0 || w > 65535 || h > 65535 || len(au) == 0 || len(au) > maxAVCWire {
+// Region masks select which pixels of the coded picture are painted on
+// the RDP surface (MS-RDPEGFX 2.2.4.4/5). Keep the full-size coded picture,
+// but leave other regions available for exact updates in the same frame.
+func avc420Stream(w, h int, regions []image.Rectangle, au []byte) ([]byte, error) {
+	bounds := image.Rect(0, 0, w, h)
+	if w <= 0 || h <= 0 || w > 65535 || h > 65535 || len(au) == 0 || len(au) > maxAVCWire || len(regions) == 0 || len(regions) > 4096 {
 		return nil, fmt.Errorf("rdp: invalid AVC stream")
 	}
 	meta := &writer{}
-	meta.u32(1)
-	meta.u16(0)
-	meta.u16(0)
-	meta.u16(uint16(w))
-	meta.u16(uint16(h))
-	meta.u8(26)
-	meta.u8(50)
+	meta.u32(uint32(len(regions)))
+	for _, r := range regions {
+		if r.Empty() || !r.In(bounds) {
+			return nil, fmt.Errorf("rdp: invalid AVC region")
+		}
+		meta.u16(uint16(r.Min.X))
+		meta.u16(uint16(r.Min.Y))
+		meta.u16(uint16(r.Max.X))
+		meta.u16(uint16(r.Max.Y))
+	}
+	// All region rectangles precede all quantization/quality entries.
+	for range regions {
+		meta.u8(26)
+		meta.u8(50)
+	}
 	meta.bytes(au)
 	return meta.b, nil
 }
-func avc444Stream(w, h int, main, aux []byte) ([]byte, error) {
+func avc444Stream(w, h int, regions []image.Rectangle, main, aux []byte) ([]byte, error) {
 	if len(main) == 0 || len(aux) == 0 || len(main) > maxAVCWire-len(aux) {
 		return nil, fmt.Errorf("rdp: invalid AVC444 pair")
 	}
-	first, err := avc420Stream(w, h, main)
+	first, err := avc420Stream(w, h, regions, main)
 	if err != nil {
 		return nil, err
 	}
-	second, err := avc420Stream(w, h, aux)
+	second, err := avc420Stream(w, h, regions, aux)
 	if err != nil {
 		return nil, err
 	}
 	payload := make([]byte, 4, 4+len(first)+len(second))
-	// LC=0: main and auxiliary. Low 30 bits contain first complete metablk+AU length.
 	binary.LittleEndian.PutUint32(payload, uint32(len(first)))
 	payload = append(payload, first...)
 	payload = append(payload, second...)
 	return payload, nil
 }
 
-func (g *gfxHandler) sendAVC420(w, h int, au []byte) error {
-	p, err := avc420Stream(w, h, au)
-	if err != nil {
-		return err
-	}
-	return g.sendAVC(w, h, gfxCodecAVC420, p)
-}
-func (g *gfxHandler) sendAVC444(w, h int, codec uint16, main, aux []byte) error {
-	if codec != gfxCodecAVC444 && codec != gfxCodecAVC444v2 {
-		return fmt.Errorf("rdp: unnegotiated AVC444 mode")
-	}
-	p, err := avc444Stream(w, h, main, aux)
-	if err != nil {
-		return err
-	}
-	return g.sendAVC(w, h, codec, p)
-}
-
-func (g *gfxHandler) sendAVC(w, h int, codec uint16, payload []byte) error {
-	g.mu.Lock()
-	id := g.nextFrame
-	g.nextFrame++
-	if !g.sentAny {
-		g.sentAny, g.lastAckAt = true, time.Now()
-		g.lastAcked = id - 1
-	}
-	g.mu.Unlock()
-	start := &writer{}
-	start.u32(gfxTimestamp(time.Now()))
-	start.u32(id)
+func avcSurfacePDU(w, h int, codec uint16, payload []byte) []byte {
 	rect := &writer{}
 	rect.u16(gfxSurfaceID)
 	rect.u16(codec)
@@ -105,16 +88,24 @@ func (g *gfxHandler) sendAVC(w, h int, codec uint16, payload []byte) error {
 	rect.u16(uint16(h))
 	rect.u32(uint32(len(payload)))
 	rect.bytes(payload)
+	return gfxPDU(gfxWireToSurface1, rect.b)
+}
+
+func (g *gfxHandler) sendAVC(w, h int, codec uint16, payload []byte) error {
+	g.mu.Lock()
+	id := g.nextFrame
+	g.nextFrame++
+	g.mu.Unlock()
+	start := &writer{}
+	start.u32(gfxTimestamp(time.Now()))
+	start.u32(id)
 	end := &writer{}
 	end.u32(id)
 	p := gfxPDU(gfxStartFrame, start.b)
-	p = append(p, gfxPDU(gfxWireToSurface1, rect.b)...)
+	p = append(p, avcSurfacePDU(w, h, codec, payload)...)
 	p = append(p, gfxPDU(gfxEndFrame, end.b)...)
 	g.mu.Lock()
-	if g.sentAt == nil {
-		g.sentAt = make(map[uint32]time.Time)
-	}
-	g.sentAt[id] = time.Now()
+	g.flow.record(id, len(p), time.Now())
 	g.stFrames++
 	g.stBytes += len(p)
 	g.mu.Unlock()

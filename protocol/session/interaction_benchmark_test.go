@@ -21,7 +21,7 @@ func TestWeakLinkVisibleInteraction(t *testing.T) {
 	if os.Getenv("GO_DESKTOP_INTERACTION") != "1" {
 		t.Skip("opt-in visible feedback benchmark")
 	}
-	modes := []string{"pull", "hybrid-jpeg", "hybrid-low-latency", "rfb", "rfb-tight", "rfb-jpeg"}
+	modes := []string{"pull", "hybrid-jpeg", "hybrid-auto", "hybrid-low-latency", "rfb", "rfb-tight", "rfb-jpeg"}
 	if mode := os.Getenv("GO_DESKTOP_INTERACTION_MODE"); mode != "" {
 		modes = []string{mode}
 	}
@@ -60,10 +60,10 @@ func TestWeakLinkVisibleInteraction(t *testing.T) {
 				}
 				cfg := ServerConfig{TrustedStream: true, AllowInput: true, VideoFPS: 20}
 				features := FeatureFrames | FeatureInput
-				if mode == "hybrid-jpeg" || mode == "hybrid-low-latency" {
+				if mode == "hybrid-jpeg" || mode == "hybrid-auto" || mode == "hybrid-low-latency" {
 					cfg.Hybrid = &AdaptiveVideoPolicy{}
 					cfg.AllowJPEG = true
-					cfg.Pacing = &PacingPolicy{}
+					cfg.Pacing = &PacingPolicy{DisablePictureLatency: mode == "hybrid-jpeg"}
 					if os.Getenv("GO_DESKTOP_INTERACTION_TRACE") == "1" {
 						cfg.Pacing.OnSample = func(s PacingSample) {
 							t.Logf("picture %dB write=%v budget=%d q=%d", s.PayloadBytes, s.WriteTime, s.JPEGEntryBytes, s.JPEGQuality)

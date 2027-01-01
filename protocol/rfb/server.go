@@ -207,7 +207,8 @@ func (s *Server) serveConn(parent context.Context, conn io.ReadWriteCloser, auth
 	defer s.closePeerReader(peer, conn)
 	in := peer.in
 	input := &peer.input
-	w := bufio.NewWriterSize(wire.FullWriter{Writer: conn}, 64*1024)
+	meter := jpegWriteMeter{Writer: wire.FullWriter{Writer: conn}}
+	w := bufio.NewWriterSize(&meter, 64*1024)
 	pixel := DefaultPixelFormat()
 	resize := false
 	extendedResize, desktopAnnounced := false, false
@@ -218,6 +219,7 @@ func (s *Server) serveConn(parent context.Context, conn io.ReadWriteCloser, auth
 	preferTight := false
 	jpegQuality := 0
 	var jpegRepair tightJPEGRepair
+	var jpegRate jpegPressure
 	var tight *tightEncoder
 	copyEnabled := false
 	videoEnabled := false
@@ -275,8 +277,7 @@ func (s *Server) serveConn(parent context.Context, conn io.ReadWriteCloser, auth
 		if s.cfg.AdaptiveVideo != nil && video.active {
 			deadline = adaptive.last.Add(policy.IdleRepair)
 		}
-		if jpegRepair.intersects(pending.rect) {
-			jpegDeadline := jpegRepair.last.Add(tightJPEGIdleRepair)
+		if jpegDeadline := jpegRepair.deadline(pending.rect); !jpegDeadline.IsZero() {
 			if deadline.IsZero() || jpegDeadline.Before(deadline) {
 				deadline = jpegDeadline
 			}
@@ -436,7 +437,7 @@ func (s *Server) serveConn(parent context.Context, conn io.ReadWriteCloser, auth
 				// incremental requests only. Explicit refreshes/partial views
 				// stay exact. Prefer negotiated full-frame video when enabled.
 				jpegWanted := s.cfg.AllowJPEG && jpegQuality > 0 && tightEnabled && pixel.Depth == 24 && pixel.BitsPerPixel == 32 && r == src.Bounds() && pending.incremental && !videoEnabled
-				canCopy := copyEnabled && len(jpegRepair.pending) == 0
+				canCopy := copyEnabled
 				// A partial-request transition out of video cannot repair pixels
 				// outside the requested region. Do not re-enter adaptive video
 				// until the lossless baseline is complete again.
@@ -462,7 +463,10 @@ func (s *Server) serveConn(parent context.Context, conn io.ReadWriteCloser, auth
 						} else if baselineSequenceValid {
 							if hints, known := snap.DamageSince(baselineSequence); known {
 								if canCopy && !videoWanted {
-									plannedCopies, rects, movePlanned = base.planHintMove(src, r, hints, s.cfg.TileSize, s.limits.MaxRectangles)
+									plannedCopies, rects, movePlanned = base.planSourceMotion(src, r, hints, s.limits.MaxRectangles, snap.Motion.Since(baselineSequence))
+									if !movePlanned {
+										plannedCopies, rects, movePlanned = base.planHintMove(src, r, hints, s.cfg.TileSize, s.limits.MaxRectangles)
+									}
 								}
 								if !movePlanned {
 									rects = base.dirtyHints(src, r, hints, s.cfg.TileSize, s.limits.MaxRectangles)
@@ -515,52 +519,68 @@ func (s *Server) serveConn(parent context.Context, conn io.ReadWriteCloser, auth
 					baselineSequenceValid = false
 					rects = []image.Rectangle{r}
 				}
-				// Do not copy from a lossy client surface. Repair missing exact
-				// pixels after idle or as soon as the viewer disables JPEG or
-				// requests an exact/partial refresh. A partial repair never
-				// retires outstanding damage outside the requested rectangle.
-				repairJPEG := jpegRepair.intersects(r) && (!jpegWanted || len(rects) == 0 && time.Since(jpegRepair.last) >= tightJPEGIdleRepair)
-				if repairJPEG {
-					region := jpegRepair.repair(r)
-					for _, d := range rects {
-						region = region.Union(d)
-					}
-					rects = []image.Rectangle{region}
-					plannedCopies, movePlanned = nil, false
-				}
-				if len(rects) > 0 || len(plannedCopies) > 0 || r.Empty() || cd.count() > 0 {
-					copies := plannedCopies
-					if movePlanned {
-						// Verified copy and remaining repair were already planned from native damage.
-					} else if pending.incremental && canCopy {
+				// Decide ordinary damage/copies first. Quiet lossy areas
+				// are independent exact repairs, even while another region moves.
+				copies := plannedCopies
+				if !movePlanned {
+					if pending.incremental && canCopy {
 						copies, rects = base.planCopiesMode(src, rects, preferTight && tightEnabled)
 					} else {
 						rects = coalesce(rects)
 					}
-					if len(copies)+len(rects) > s.limits.MaxRectangles {
-						copies = nil
-						rects = []image.Rectangle{r}
+				}
+				if !jpegRepair.safeCopies(copies) {
+					for _, c := range copies {
+						rects = append(rects, c.rect)
 					}
+					copies = nil
+				}
+				covered := append([]image.Rectangle(nil), rects...)
+				for _, c := range copies {
+					covered = append(covered, c.rect)
+				}
+				repairs := jpegRepair.due(r, covered, time.Now(), !jpegWanted)
+				// A conservative full-region repair on excessive fragmentation
+				// supersedes all copies and candidate JPEGs.
+				if len(repairs) == 1 && repairs[0] == r {
+					copies, rects = nil, nil
+					jpegWanted = false
+				}
+				if len(copies)+len(rects)+len(repairs) > s.limits.MaxRectangles {
+					copies, rects, repairs = nil, []image.Rectangle{r}, nil
+					jpegWanted = false
+				}
+				if len(rects) > 0 || len(repairs) > 0 || len(copies) > 0 || r.Empty() || cd.count() > 0 {
+					var jpegWrite *tightJPEGWrite
+					if jpegWanted && len(rects) > 0 {
+						rects, jpegWrite = partitionTightJPEG(src, rects, s.limits.MaxRectangles-len(copies)-len(repairs), jpegRate.quality(jpegQuality))
+					}
+					rects = append(rects, repairs...)
 					if (preferTight || jpegWanted) && tightEnabled {
 						rects = splitTight(rects, s.limits.MaxRectangles-len(copies))
 					}
 					cd = cd.fit(s.limits.MaxRectangles - len(rects) - len(copies))
-					var jpegWrite *tightJPEGWrite
-					if jpegWanted && !repairJPEG {
-						jpegWrite = &tightJPEGWrite{quality: jpegQuality}
-					}
+					meter.begin(jpegWanted)
 					if e = s.timedWrite(conn, func() error {
 						return writeUpdate(w, src, copies, rects, pixel, zrle, zrleEnabled, tight, tightEnabled, preferTight, cd, s.limits.MaxRectangles, jpegWrite)
 					}); e != nil {
 						return e
 					}
+					if jpegWanted {
+						jpegRate.observe(meter)
+					}
+					meter.enabled = false
 					cursor.commit(cd)
 					var sentJPEG []image.Rectangle
 					if jpegWrite != nil {
 						sentJPEG = jpegWrite.sent
 					}
 					if len(jpegRepair.pending) > 0 || len(sentJPEG) > 0 {
-						jpegRepair.commit(rects, sentJPEG, time.Now())
+						sent := append([]image.Rectangle(nil), rects...)
+						for _, c := range copies {
+							sent = append(sent, c.rect)
+						}
+						jpegRepair.commit(sent, sentJPEG, time.Now())
 						stopIdle()
 					}
 					if r == src.Bounds() {
@@ -655,6 +675,7 @@ func (s *Server) serveConn(parent context.Context, conn io.ReadWriteCloser, auth
 				tightEnabled = false
 				preferTight = false
 				jpegQuality = 0
+				jpegRate = jpegPressure{}
 				copyEnabled = false
 				videoEnabled = false
 				cursor = cursorWireState{}
@@ -864,7 +885,7 @@ func writeUpdate(w *bufio.Writer, src frame.PixelReader, copies []copyOp, rects 
 			r = rects[i]
 		}
 		area := r.Dx() * r.Dy()
-		if jpegWrite != nil && tightEnabled && tight != nil && !solid {
+		if jpegWrite != nil && tightEnabled && tight != nil && !solid && jpegWrite.permits(r) {
 			if data, ok := tryTightJPEG(src, r, p, jpegWrite.quality); ok {
 				if e := writeTightJPEG(w, r, data); e != nil {
 					return e

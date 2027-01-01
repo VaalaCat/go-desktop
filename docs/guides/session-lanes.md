@@ -39,7 +39,7 @@ depend on a dropped picture; this is distinct from the reliable picture
 lane. The default CLI and browser viewer use one stream unless the host supplies
 an explicit multi-stream binding. VNC and RDP wire behavior is unchanged.
 
-## Optional JPEG preview
+## Optional raster preview
 
 Pass an authenticated `Lanes.Preview` on both peers, optionally without
 `Picture`. Request hybrid raster support on the client and enable
@@ -52,11 +52,14 @@ picture backlog exceeds `PreviewConfig.BacklogBytes` (default 32 KiB).
 While a preview connection is present and the picture is changing, the
 server waits before adding another reliable picture to that backlog. An
 ACK can release the wait; a geometry change or 100 ms of idle capture
-also lets it send a sharp update without waiting for ACKs.
+also lets it send a sharp update without waiting for ACKs. Structured cells
+prefer exact PNG, rich motion uses independently coded JPEG. Adaptive
+32/64/128-pixel grids support both small datagrams and larger host messages.
+The reliable path always remains the authoritative exact reference.
 
 Render `VisualUpdate.Preview` on an independent transparent layer, even
 for video. Reset or clear old
-cells before painting; invalidate asynchronous JPEG work when a newer
+cells before painting; invalidate asynchronous raster work when a newer
 update clears or replaces the cell. Multiple updates can share a sequence.
 
 ## Foreign runtime and embedding
@@ -69,4 +72,4 @@ overlay change; WASI `gd_native_preview_copy` and Rust
 `ClientConfig{PictureWindow: 8, PictureBytesTarget: 256 << 10}` can be
 used with or without optional lanes.
 
-See the [wire reference](../reference/session.md#optional-jpeg-preview-lane).
+See the [wire reference](../reference/session.md#optional-raster-preview-lane).

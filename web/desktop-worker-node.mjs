@@ -11,9 +11,17 @@ const probed = [], received = [], drained = [], ended = [], touches = [], pens =
 const png = Uint8Array.of(137, 80, 78, 71);
 const geometry = { Generation: "1", Revision: "2", Size: { X: 64, Y: 64 } };
 const capabilities = { MaxTouches: 2, TouchPressure: true, Pen: true, PenPressure: true, PenTilt: true, PenHover: true };
-const mask = [1, 2, 3, 4, 5, 6, 7, 25, 31, 32, 36, 37, 39, 40, 48, 49].reduce((sum, bit) => sum + 2 ** bit, 0);
+const mask = [1, 2, 3, 4, 5, 6, 7, 25, 31, 32, 36, 39, 40, 46, 48, 49].reduce((sum, bit) => sum + 2 ** bit, 0);
 let creation, postedClipboard = false, nextVisual = { sequence: "42", width: 64, height: 64 }, extension, pictureFirst = true;
-const geometryQueries = [];
+const geometryQueries = [], pendingVisuals = [], painted = [];
+let finishVideo, finishRaster, acknowledgeFrame;
+class VideoDecoderFixture {
+  static isConfigSupported(config) { probed.push(config.codec); return { supported: true }; }
+  constructor({ output }) { this.output = output; }
+  configure() {}
+  close() { this.state = "closed"; }
+  decode({ timestamp }) { finishVideo = () => this.output({ timestamp, kind: "video", close() {} }); }
+}
 const digitizerRPC = new EventTarget();
 let workers = 0;
 let blockPointer = true, blockDigitizer = false;
@@ -30,6 +38,7 @@ const sdk = {
   copyFrameSnapshot: () => ({ sequence: 1, width: 64, height: 64, stride: 256, bytes: 16384 }),
   createNativeLaneClient(...args) { creation = args; return 1; },
   status: () => ({ status: 2 }), desktopCapabilities: () => mask, nativeExtensionFeatures: () => 31,
+  nativeLaneState: () => ({ closed: false }),
   feedNativeLane(_, lane, bytes) {
     received.push([lane, [...bytes]]);
     if (lane === 1 && pictureFirst) { pictureFirst = false; return 1; }
@@ -43,6 +52,7 @@ const sdk = {
   endNativeLane(_, lane) { ended.push(lane); return 0; },
   close() {},
   nextVisual() {
+    if (pendingVisuals.length) return pendingVisuals.shift();
     if (!nextVisual) return null;
     const visual = nextVisual;
     nextVisual = undefined;
@@ -56,6 +66,12 @@ const sdk = {
     return { sequence: 3, text: "PNG from peer", png };
   },
   sendClipboardContent(_, text, png) { clipboardWrites.push({ text, png }); return 0; },
+  setClipboardContent(_, text, png) {
+    clipboardWrites.push({ text, png });
+    if (text === "reject") return Promise.reject(Object.assign(new Error("Remote refused the clipboard"), { code: "denied" }));
+    if (text === "disconnect") return new Promise(() => {});
+    return Promise.resolve();
+  },
   nativeDigitizer(_, sequence) {
     geometryQueries.push(sequence);
     digitizerRPC.dispatchEvent(new Event("query"));
@@ -79,26 +95,35 @@ const sdk = {
 
 class Canvas extends EventTarget {
   width = 1; height = 1;
-  getContext() { return { clearRect() {}, createImageData: (width, height) => ({ width, height, data: new Uint8ClampedArray(width * height * 4) }), putImageData() {} }; }
+  getContext() { return { clearRect() {}, createImageData: (width, height) => ({ width, height, data: new Uint8ClampedArray(width * height * 4) }),
+    drawImage(image, x, y, w, h) { painted.push([image.kind, x, y, w, h]); },
+    putImageData(image, x, y) { painted.push(["rgba", x, y, image.width, image.height]); } }; }
 }
 class WorkerFixture {
   constructor() {
     workers++;
-    const self = { GoDesktop: sdk, VideoDecoder: { isConfigSupported(config) { probed.push(config.codec); return { supported: true }; } } };
+    const self = { GoDesktop: sdk, VideoDecoder: VideoDecoderFixture };
     this.receive = self;
     this.timers = new Set();
     vm.runInNewContext(source, {
-      self, Uint8Array, queueMicrotask,
+      self, Uint8Array, queueMicrotask, Blob, VideoDecoder: VideoDecoderFixture,
+      EncodedVideoChunk: class { constructor(data) { Object.assign(this, data); } },
+      createImageBitmap: () => new Promise(resolve => { finishRaster = () => resolve({ kind: "jpeg", close() {} }); }),
       setTimeout: (fn, ms) => { const id = setTimeout(() => { this.timers.delete(id); fn(); }, ms); this.timers.add(id); return id; },
       clearTimeout,
       postMessage: data => queueMicrotask(() => this.onmessage?.({ data })),
     });
   }
-  postMessage(data) { queueMicrotask(() => this.receive.onmessage({ data })); }
+  postMessage(data) {
+    const deliver = () => queueMicrotask(() => this.receive.onmessage({ data }));
+    if (data.kind === "frame-drawn" && finishVideo && !acknowledgeFrame) acknowledgeFrame = deliver;
+    else deliver();
+  }
   terminate() { this.onmessage = null; for (const timer of this.timers) clearTimeout(timer); }
 }
 Object.assign(globalThis, {
   HTMLCanvasElement: Canvas, Worker: WorkerFixture, window: new EventTarget(), location: new URL("http://localhost/"),
+  ImageData: class { constructor(data, width, height) { Object.assign(this, { data, width, height }); } },
   document: Object.assign(new EventTarget(), { createElement: () => new Canvas() }),
 });
 const viewer = new DesktopViewer({ canvas: new Canvas(), bindPointer: false });
@@ -128,6 +153,7 @@ try {
   assert.deepEqual(probed, ["avc1.640028", "hev1.1.6.L120.B0", "av01.0.08M.08", "vp8", "vp09.00.10.08"]);
   assert.deepEqual([...creation[5]], ["h264", "h265", "av1", "vp8", "vp9"]);
   assert.equal(creation[6], 31);
+  assert(creation[3] & 256, "ordered Worker viewer opts into raster after video");
   assert(creation[8] > 0 && creation[9] === 8192);
   assert.deepEqual(drained.map(([lane]) => lane), ["control", "picture", "preview"]);
   assert.equal(viewer.getExtensionFeatures(), 31);
@@ -139,6 +165,7 @@ try {
   assert.deepEqual((await clipboard)[0].detail, { sequence: 3, text: "PNG from peer", png });
   assert(viewer.sendClipboardContent({ text: "PNG to peer", png }));
   assert.deepEqual(await viewer.getDigitizerInfo(), { Geometry: geometry, Capabilities: capabilities });
+  await verifyClipboardReply(viewer);
   const touch = { ID: 1, Phase: 1, Position: { X: 2, Y: 3 } };
   assert(viewer.sendTouchFrame({ Geometry: geometry, Contacts: [touch] }));
   const pen = { Geometry: geometry, ID: 2, Phase: 1, Position: { X: 2, Y: 3 }, HasPressure: true, Pressure: 100, Barrel: true };
@@ -152,7 +179,7 @@ try {
   await viewer.beginExtension({ operation: "semantic-snapshot" });
   assert.equal((await second)[0].detail.operation, "semantic-snapshot");
   assert.deepEqual(extensions, ["file-read", "semantic-snapshot"]);
-  assert.deepEqual(clipboardWrites, [{ text: "PNG to peer", png }]);
+  assert.deepEqual(clipboardWrites.slice(0, 1), [{ text: "PNG to peer", png }]);
   assert.deepEqual(touches[0].Contacts, [touch]);
   assert.deepEqual(pens[0], pen);
   assert.deepEqual([pens[1].Pressure, pens[1].TiltX, pens[1].TiltY, pens[1].Eraser, pens[1].Barrel], [32768, -20, 40, true, true]);
@@ -178,12 +205,15 @@ try {
   await resizedPrefetch;
   await viewer.getDigitizerInfo();
   assert.deepEqual(geometryQueries, ["42", "43"]);
+  await verifyVideoRasterOrder(viewer);
   viewer.stop();
-  await viewer.start({ protocol: "native", allowTrustedNone: true, transport });
+  await viewer.start({ protocol: "native", allowTrustedNone: true, clipboard: true, transport });
   ended.length = 0;
   assert.equal(workers, 1, "Reconnect reuses the viewer Worker");
   const disconnected = once(viewer, "state");
+  const pendingClipboard = assert.rejects(viewer.setClipboardContent({ text: "disconnect", png }), { code: "aborted" });
   closeLane();
+  await pendingClipboard;
   assert.equal((await disconnected)[0].detail.phase, "disconnected");
   assert.deepEqual(ended, [0, 1, 2]);
 } finally {
@@ -203,7 +233,7 @@ try {
   globalThis.performance = { now: () => now };
   directViewer.setStatsEnabled(true);
   const frame = once(directViewer, "frame");
-  await directViewer.start({ api: sdk, protocol: "native", allowTrustedNone: true, enableInput: true, transportFactory(context) {
+  await directViewer.start({ api: sdk, protocol: "native", allowTrustedNone: true, enableInput: true, clipboard: true, transportFactory(context) {
     assert.equal(context.sessionVersion, 7);
     return { ...transport, lanes: ["control"] };
   } });
@@ -236,9 +266,56 @@ try {
   await verifyInputBurst(directViewer, false);
   await verifyDigitizerBurst(directViewer, false);
   await verifyAlternatingTouch(directViewer, false);
+  await verifyClipboardReply(directViewer);
+  const pendingClipboard = assert.rejects(directViewer.setClipboardContent({ text: "disconnect", png }), { code: "aborted" });
+  await tick(0);
+  directViewer.stop();
+  await pendingClipboard;
 } finally {
   globalThis.performance = realPerformance;
   directViewer.destroy();
+}
+
+async function verifyVideoRasterOrder(viewer) {
+  const frame = { width: 96, height: 64, rects: [] };
+  const whole = { x: 0, y: 0, width: 96, height: 64 };
+  pendingVisuals.push(
+    { ...frame, sequence: "44", video: { codec: "h264", pts: "0", timeScale: 90000, keyframe: true,
+      needsDecoderReset: true, config: new Uint8Array(), data: Uint8Array.of(1), region: whole } },
+    { ...frame, sequence: "45", rects: [{ x: 12, y: 8, width: 8, height: 8, kind: "jpeg", data: Uint8Array.of(1) }] },
+    { ...frame, sequence: "45", isFullFrame: true, rects: [{ ...whole, kind: "rgba", data: new Uint8Array(96 * 64 * 4) }] },
+  );
+  const waitFor = async predicate => {
+    for (let i = 0; i < 100 && !predicate(); i++) await tick(5);
+    assert(predicate(), viewer.state.error?.message);
+  };
+  painted.length = 0;
+  changed();
+  await waitFor(() => finishVideo);
+  assert.equal(pendingVisuals.length, 2);
+  assert.deepEqual(painted, []);
+  finishVideo();
+  await waitFor(() => acknowledgeFrame);
+  changed();
+  await tick(0);
+  assert.deepEqual(painted, [["video", 0, 0, 96, 64]]);
+  assert.equal(pendingVisuals.length, 2, "wait for the main thread to acknowledge the video draw");
+  acknowledgeFrame();
+  await waitFor(() => finishRaster);
+  assert.equal(pendingVisuals.length, 1);
+  finishRaster();
+  await waitFor(() => painted.length === 3);
+  assert.deepEqual(painted, [["video", 0, 0, 96, 64], ["jpeg", 12, 8, 8, 8], ["rgba", 0, 0, 96, 64]]);
+  console.log("PASS worker waits for video decode and draw acknowledgement before raster, followed by exact repair");
+}
+
+async function verifyClipboardReply(viewer) {
+  for (const text of ["accepted", "reject"]) {
+    const reply = viewer.setClipboardContent({ text, png });
+    if (text === "reject") await assert.rejects(reply, { code: "denied" });
+    else await reply;
+    assert.deepEqual(clipboardWrites.at(-1), { text, png });
+  }
 }
 
 async function verifyInputBurst(desktop, worker) {

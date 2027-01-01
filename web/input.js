@@ -20,8 +20,53 @@ export function keysym(event) {
 }
 export const mouseButtons = buttons => (buttons & 1) | ((buttons & 2) << 1) | ((buttons & 4) >> 1);
 
+// Normalize browser WheelEvent deltas as a viewer policy, not as a
+// universal conversion between OS pixels and wheel hardware. Keep both
+// axes and fractional remainders instead of losing sub-detent input.
+export function createWheelForwarder({capabilities,sendScroll,pulse,signal,environment=globalThis}) {
+  let x=0,y=0,unit=-1, timer,last;
+  const finish=()=>{
+    if (timer!==undefined) environment.clearTimeout(timer);
+    timer=undefined;
+    if (unit===1 && last && (capabilities()&1)) sendScroll(last.x,last.y,1,0,0,true);
+    last=undefined;
+  };
+  signal?.addEventListener("abort",()=>{if(timer!==undefined) environment.clearTimeout(timer);},{once:true});
+  return (point,dx,dy,buttons)=>{
+    const caps=capabilities(),next=(caps&1)?1:(caps&2)?2:0;
+    if (unit!==next) { finish();x=y=0;unit=next; }
+    const scale=unit===1?1:unit===2?120/40:1/40;
+    x+=dx*scale;y+=dy*scale;
+    const ix=Math.max(-32767,Math.min(32767,Math.trunc(x)));
+    const iy=Math.max(-32767,Math.min(32767,Math.trunc(y)));
+    if (unit) {
+      if (!ix&&!iy) return true;
+      if (!sendScroll(point.x,point.y,unit,ix,iy,false)) return false;
+      x-=ix;y-=iy;
+      if(unit===1) {
+        last=point;
+        if(timer!==undefined) environment.clearTimeout(timer);
+        timer=environment.setTimeout(finish,100);
+      }
+      return true;
+    }
+    // Standard RFB: accumulate whole pulses on each axis. Bound per event
+    // to keep extreme wheel devices from monopolizing input dispatch.
+    for (const axis of ["x","y"]) {
+      let value=axis==="x"?x:y;
+      for(let n=0;n<16&&Math.abs(value)>=1;n++) {
+        const positive=value>0, bit=axis==="x"?(positive?64:32):(positive?16:8);
+        if(!pulse(point,buttons,bit)) return false;
+        value+=positive?-1:1;
+        if(axis==="x") x=value;else y=value;
+      }
+    }
+    return true;
+  };
+}
+
 // 绑定 SDK 默认画布的原始键盘和指针事件。
-export function bindCanvasInput({ canvas, signal, keys, pointer, canInput, focused, sendKey, sendPointer, nativePointer, position, releaseInputs, buttonMask, digitizer, fail, bindPointer }) {
+export function bindCanvasInput({ canvas, signal, keys, pointer, canInput, focused, sendKey, sendPointer, sendScroll, scrollCapabilities, nativePointer, position, releaseInputs, buttonMask, digitizer, fail, bindPointer }) {
     const on = (name, fn, options = {}) => canvas.addEventListener(name, fn, { ...options, signal });
     on("keydown", event => {
       if (!canInput() || !focused()) return;
@@ -77,19 +122,17 @@ export function bindCanvasInput({ canvas, signal, keys, pointer, canInput, focus
       else if (pointer.id !== null && (!d || !["touch","pen"].includes(event.pointerType))) releaseInputs();
     });
     on("contextmenu", event => { if (canInput() && focused()) event.preventDefault(); });
+    const wheelForward=createWheelForwarder({capabilities:scrollCapabilities??(()=>0),sendScroll,signal,pulse:(p,base,bit)=>{
+      if(!sendPointer(p.x,p.y,base|bit)) return false;
+      if(!sendPointer(p.x,p.y,base)) {fail("Wheel release failed; session closed for safety");return false;}
+      return true;
+    }});
     on("wheel", event => {
       if (!canInput() || !focused()) return;
-      const p = position(event); if (!p) return;
-      const bit = Math.abs(event.deltaY) >= Math.abs(event.deltaX)
-        ? (event.deltaY < 0 ? 8 : event.deltaY > 0 ? 16 : 0)
-        : (event.deltaX < 0 ? 32 : event.deltaX > 0 ? 64 : 0);
-      if (!bit) return;
-      const base = buttonMask() & 7;
-      if (sendPointer(p.x, p.y, base | bit)) {
-        if (!sendPointer(p.x, p.y, base)) fail("Wheel release failed; session closed for safety");
-        event.preventDefault();
-      }
-    }, { passive: false });
+      const p=position(event);if(!p)return;
+      const scale=event.deltaMode===1?16:event.deltaMode===2?canvas.clientHeight:1;
+      if(wheelForward(p,event.deltaX*scale,event.deltaY*scale,buttonMask()&7)) event.preventDefault();
+    }, {passive:false});
 }
 
 /** Bind optional viewport gestures, keyboard, and IME to host-provided elements. */
@@ -357,7 +400,8 @@ export function bindDesktopInput({ viewer, surface: stage, keyboardTarget, imeTa
   onSurface("contextmenu", event => {
     if (getViewport().width && event.target === getKeyboardTarget()) event.preventDefault();
   });
-  let wheelRemainder = 0;
+  const wheelForward=createWheelForwarder({capabilities:()=>viewer.scrollCapabilities??0,
+    sendScroll:(...args)=>viewer.sendScroll(...args),pulse:sendPointer,signal,environment});
   onSurface("wheel", event => {
     const { width, viewHeight, scale } = getViewport();
     if (!width || event.target.closest("form")) return;
@@ -373,12 +417,7 @@ export function bindDesktopInput({ viewer, surface: stage, keyboardTarget, imeTa
       const remote = remotePoint(pointOf(event));
       if (!remote || !canInput()) return;
       event.preventDefault();
-      const horizontal = Math.abs(dx) > Math.abs(dy);
-      wheelRemainder += horizontal ? dx : dy;
-      if (Math.abs(wheelRemainder) < 32) return;
-      const bit = horizontal ? (wheelRemainder < 0 ? 32 : 64) : (wheelRemainder < 0 ? 8 : 16);
-      sendPointer(remote, mouseButtons(event.buttons), bit);
-      wheelRemainder %= 32;
+      if(!wheelForward(remote,dx,dy,mouseButtons(event.buttons))) onInputError("Couldn’t send scroll to the remote desktop.");
     }
   }, { passive: false });
 

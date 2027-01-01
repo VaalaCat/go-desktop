@@ -22,6 +22,7 @@ import (
 
 	godesktop "github.com/VaalaCat/go-desktop"
 	"github.com/VaalaCat/go-desktop/backend/memory"
+	"github.com/VaalaCat/go-desktop/codec/h264"
 	"github.com/VaalaCat/go-desktop/desktop"
 	"github.com/VaalaCat/go-desktop/frame"
 	"github.com/VaalaCat/go-desktop/internal/cliconfig"
@@ -61,7 +62,7 @@ func parse(args []string, stderr io.Writer) (o options, err error) {
 	fs.BoolVar(&o.cursor, "independent-cursor", false, "request independent native cursor metadata")
 	fs.IntVar(&o.outputSize.X, "output-width", 0, "fixed output width, 0 original (with output-height)")
 	fs.IntVar(&o.outputSize.Y, "output-height", 0, "fixed output height (with output-width)")
-	fs.BoolVar(&o.gfx, "gfx", false, "opt into standard lossless RDP GFX")
+	fs.BoolVar(&o.gfx, "lossless-gfx", false, "always use exact Planar in negotiated GFX (default adaptive mixed visuals)")
 	if err = cliconfig.Parse(fs, args); err != nil {
 		return
 	}
@@ -329,6 +330,11 @@ type DesktopServerOptions struct {
 	FrameInterval, HandshakeTimeout, MaxSession                          time.Duration
 	AllowInput, AllowClipboard, AllowResize, SeparateCursor, LosslessGFX bool
 	OpenDesktop                                                          func(context.Context) (desktop.Desktop, error)
+	// Optional hardware/video factories; unavailable or rejected peers retain
+	// the normal progressive/planar graphics path.
+	AVC420Encoder  h264.EncoderFactory
+	AVC444Encoder  h264.YCbCrEncoderFactory
+	PreferAVC444V2 bool
 }
 
 // DesktopServer 持有 RDP 连接配置和应用凭据。
@@ -412,6 +418,9 @@ func NewDesktopServer(o DesktopServerOptions) (*DesktopServer, error) {
 		AllowResize:         o.AllowResize,
 		SeparateCursor:      o.SeparateCursor,
 		LosslessGFX:         o.LosslessGFX,
+		AVC420Encoder:       o.AVC420Encoder,
+		AVC444Encoder:       o.AVC444Encoder,
+		PreferAVC444V2:      o.PreferAVC444V2,
 		AllowImageClipboard: o.AllowClipboard,
 	}
 	if o.AllowClipboard {
@@ -550,4 +559,11 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	return s.Serve(ctx, ln)
+}
+
+func (v *ownedView) ScrollCapabilities() desktop.ScrollUnit {
+	if !v.caps.Input {
+		return 0
+	}
+	return desktop.ScrollCapabilities(v.Desktop)
 }

@@ -21,11 +21,9 @@ func TestRDPWeakLinkVisibleInteraction(t *testing.T) {
 	if os.Getenv("GO_DESKTOP_INTERACTION") != "1" {
 		t.Skip("opt-in visible feedback benchmark")
 	}
-	for _, gfx := range []bool{false, true} {
-		mode := "rdp-bitmap"
-		if gfx {
-			mode = "rdp-gfx"
-		}
+	for _, mode := range []string{"rdp-bitmap", "rdp-gfx", "rdp-auto"} {
+		gfx := mode != "rdp-bitmap"
+		exact := mode == "rdp-gfx"
 		t.Run(mode, func(t *testing.T) {
 			interaction.Run(t, mode, func(ctx context.Context, d *memory.Desktop, a, b net.Conn) (interaction.Peer, error) {
 				tlsCfg, pin := cert(t)
@@ -34,13 +32,13 @@ func TestRDPWeakLinkVisibleInteraction(t *testing.T) {
 						return fmt.Errorf("fixture authorization")
 					}
 					return nil
-				}, Open: func(context.Context, *yard.ConnInfo) (desktop.Desktop, error) { return d, nil }, AllowInput: true, LosslessGFX: gfx, FrameInterval: 50 * time.Millisecond})
+				}, Open: func(context.Context, *yard.ConnInfo) (desktop.Desktop, error) { return d, nil }, AllowInput: true, LosslessGFX: exact, FrameInterval: 50 * time.Millisecond})
 				if e != nil {
 					return interaction.Peer{}, e
 				}
 				done := make(chan error, 1)
 				go func() { done <- s.ServeConn(ctx, a) }()
-				c, e := client.Connect(ctx, b, client.ClientConfig{Username: "fixture", Password: "test-only", CertificateFingerprint: pin, Width: interaction.Width, Height: interaction.Height, EnableGFX: gfx, Timeout: 10 * time.Second})
+				c, e := client.Connect(ctx, b, client.ClientConfig{Username: "fixture", Password: "test-only", CertificateFingerprint: pin, Width: interaction.Width, Height: interaction.Height, DisableGFX: !gfx, Timeout: 10 * time.Second})
 				if e != nil {
 					a.Close()
 					return interaction.Peer{}, e
@@ -50,7 +48,11 @@ func TestRDPWeakLinkVisibleInteraction(t *testing.T) {
 					if errors.Is(e, client.ErrNoUpdate) {
 						return interaction.Picture{}, interaction.ErrNoPicture
 					}
-					return interaction.Picture{Pixels: f.Buffer, Mode: "exact"}, e
+					label := "exact"
+					if mode == "rdp-auto" {
+						label = "adaptive"
+					}
+					return interaction.Picture{Pixels: f.Buffer, Mode: label}, e
 				}, Send: func(_ context.Context, ev desktop.Event) error { return c.SendInput(ev) }, Close: func() { c.Close(); a.Close(); <-done }}, nil
 			})
 		})

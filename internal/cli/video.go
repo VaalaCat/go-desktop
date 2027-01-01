@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"github.com/VaalaCat/go-desktop/codec/h264"
 	"github.com/VaalaCat/go-desktop/codec/video"
@@ -139,4 +140,14 @@ func configureSessionVideo(ctx context.Context, c *session.ServerConfig, f Video
 		c.Pacing = &session.PacingPolicy{}
 	}
 	return nil
+}
+
+func flagWasSet(fs *flag.FlagSet, name string) bool {
+	found := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			found = true
+		}
+	})
+	return found
 }

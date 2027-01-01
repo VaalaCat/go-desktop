@@ -8,6 +8,7 @@ import (
 	"github.com/VaalaCat/go-desktop/desktop"
 	"github.com/aiwaki/makc"
 	"image"
+	"runtime"
 )
 
 // MAKCDriver is a thin no-CGO adapter. The native Provider is responsible
@@ -62,7 +63,13 @@ func (d MAKCDriver) PressButton(ctx context.Context, b makc.MouseButton) error {
 func (d MAKCDriver) ReleaseButton(ctx context.Context, b makc.MouseButton) error {
 	return d.Client.Mouse.Release(ctx, b)
 }
-func (d MAKCDriver) Wheel(ctx context.Context, n int) error  { return d.Client.Mouse.Wheel(ctx, n) }
-func (d MAKCDriver) HWheel(ctx context.Context, n int) error { return d.Client.Mouse.HWheel(ctx, n) }
+func (d MAKCDriver) Wheel(ctx context.Context, n int) error { return d.Client.Mouse.Wheel(ctx, n) }
+func (d MAKCDriver) HWheel(ctx context.Context, n int) error {
+	if runtime.GOOS == "darwin" {
+		// Quartz 的横轴正值朝左；控制器的横轴正值朝右。
+		n = -n
+	}
+	return d.Client.Mouse.HWheel(ctx, n)
+}
 
 var _ Driver = MAKCDriver{}

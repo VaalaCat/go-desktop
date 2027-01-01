@@ -113,11 +113,12 @@ type PixelFrame struct {
 	// Optional bounded damage metadata for readers that skipped snapshots.
 	// No historical pixel storage is retained by the trail.
 	DamageTrail []DamageSpan
+	Motion      MotionHints
 }
 
 // AsPixelFrame adapts a legacy immutable contiguous snapshot without copying.
 func AsPixelFrame(f Frame) PixelFrame {
-	return PixelFrame{Buffer: f.Buffer, Sequence: f.Sequence, Time: f.Time, DamageBase: f.DamageBase, Damage: f.Damage}
+	return PixelFrame{Buffer: f.Buffer, Sequence: f.Sequence, Time: f.Time, DamageBase: f.DamageBase, Damage: f.Damage, Motion: f.Motion}
 }
 
 // Materialize returns the same immutable image in contiguous CPU memory. A
@@ -134,7 +135,7 @@ func (f PixelFrame) Materialize() Frame {
 			b = ClonePixels(f.Buffer)
 		}
 	}
-	return Frame{Buffer: b, Sequence: f.Sequence, Time: f.Time, DamageBase: f.DamageBase, Damage: f.Damage}
+	return Frame{Buffer: b, Sequence: f.Sequence, Time: f.Time, DamageBase: f.DamageBase, Damage: f.Damage, Motion: f.Motion}
 }
 
 // ClonePixels makes an independent writable copy of a validated reader.

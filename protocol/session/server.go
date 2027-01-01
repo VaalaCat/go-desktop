@@ -38,20 +38,30 @@ type ServerConfig struct {
 	NativeVideoOnly bool
 	// VideoProvider is an optional protocol-neutral low-delay codec backend.
 	// Legacy factories remain separately available to old peers.
-	VideoProvider                       video.Provider
-	VideoCodecs                         []media.Codec
-	VideoNative                         bool
+	VideoProvider video.Provider
+	VideoCodecs   []media.Codec
+	VideoNative   bool // require native input for generic video
+	// DisableNativePreference keeps hybrid generic encoders on CPU input.
+	// By default, a coherent surface and negotiated provider capabilities
+	// permit native input with CPU fallback. VideoNative is the strict mode.
+	DisableNativePreference             bool
 	VideoFPS                            float64
 	VideoBitrate, VideoKeyframeInterval int
-	// Pacing opts into transport-aware picture cadence and lossy rate control.
+	// Pacing configures transport-aware picture cadence and lossy rate control.
+	// AllowJPEG enables interactive defaults when Pacing is nil.
 	Pacing *PacingPolicy
-	// Hybrid is opt-in. CPUVideoEncoder accepts CPU snapshots when no native
+	// DisablePacing retains the unpaced pull path even with AllowJPEG.
+	DisablePacing bool
+	// Hybrid controls an explicitly selected adaptive codec path (or is
+	// enabled automatically by AllowJPEG). CPUVideoEncoder accepts CPU snapshots when no native
 	// surface path is selected; VideoEncoder takes matching native leases.
 	Hybrid          *AdaptiveVideoPolicy
 	CPUVideoEncoder h264.EncoderFactory
 	// AllowJPEG permits lossy JPEG damage on hybrid connections.
-	AllowJPEG bool
-	Preview   PreviewConfig
+	// MonitorSource optionally checks capture health even between picture requests.
+	MonitorSource desktop.Source
+	AllowJPEG     bool
+	Preview       PreviewConfig
 	// JPEGQuality is the initial/maximum negotiated lossy quality (1–100; zero defaults to 80).
 	JPEGQuality int
 	// NativeRegionEncoder optionally crops the coherent native acquisition.
@@ -83,8 +93,22 @@ type Server struct {
 	busy   atomic.Bool
 }
 
+// NewServer enables the interactive policy whenever the caller allows
+// temporary JPEG raster updates. An exact-only configuration remains exact.
 func NewServer(source desktop.Source, config ServerConfig) *Server {
-	return &Server{Source: source, Config: config}
+	return &Server{Source: source, Config: interactiveServerConfig(config)}
+}
+
+func interactiveServerConfig(c ServerConfig) ServerConfig {
+	if c.AllowJPEG && !c.NativeVideoOnly {
+		if c.Hybrid == nil {
+			c.Hybrid = &AdaptiveVideoPolicy{}
+		}
+		if c.Pacing == nil && !c.DisablePacing {
+			c.Pacing = &PacingPolicy{}
+		}
+	}
+	return c
 }
 func (s *Server) features() Features {
 	f := Features(0)
@@ -130,7 +154,7 @@ func (s *Server) features() Features {
 	if s.Config.AllowInput {
 		f |= digitizerFeatures(s.Source)
 		if _, ok := s.Source.(desktop.InputSink); ok {
-			f |= FeatureInput
+			f |= FeatureInput | scrollFeatures(desktop.ScrollCapabilities(s.Source))
 		}
 		if _, ok := s.Source.(desktop.PhysicalKeySink); ok {
 			f |= FeaturePhysicalKeys
@@ -207,19 +231,24 @@ func (s *Server) ServeConn(parent context.Context, conn io.ReadWriteCloser) erro
 }
 
 // ServeLanes optionally separates reliable picture responses from control.
-func (s *Server) ServeLanes(parent context.Context, streams Lanes) error {
+func (s *Server) ServeLanes(parent context.Context, streams Lanes) (result error) {
 	lanes := &ownedLanes{Lanes: streams}
 	conn := lanes.Control
 	defer lanes.close()
 	if conn == nil {
 		return ErrProtocol
 	}
+	if !s.busy.CompareAndSwap(false, true) {
+		return fmt.Errorf("session: one active connection per server")
+	}
+	defer s.busy.Store(false)
 	if !s.Config.TrustedStream {
 		return ErrUntrusted
 	}
 	if s.Source == nil {
 		return ErrProtocol
 	}
+	s.Config = interactiveServerConfig(s.Config)
 	if e := validateCodecList(s.Config.VideoCodecs); e != nil {
 		return e
 	}
@@ -229,10 +258,6 @@ func (s *Server) ServeLanes(parent context.Context, streams Lanes) error {
 	if s.Config.NativeRegionEncoder != nil && (s.Config.VideoEncoder == nil || s.Config.Hybrid == nil || s.Config.Hybrid.Region == nil || s.Config.NativeVideoOnly || s.Config.CPUVideoEncoder != nil) {
 		return fmt.Errorf("session: native ROI requires native hybrid encoder and region policy")
 	}
-	if !s.busy.CompareAndSwap(false, true) {
-		return fmt.Errorf("session: one active connection per server")
-	}
-	defer s.busy.Store(false)
 	ctx, cancel := context.WithCancel(parent)
 	stop := context.AfterFunc(ctx, lanes.close)
 	defer stop()
@@ -256,12 +281,12 @@ func (s *Server) ServeLanes(parent context.Context, streams Lanes) error {
 	}
 	if m.k != hello || m.id != 0 {
 		timer.Stop()
-		return ErrProtocol
+		return protocolError("host.hello_kind kind=%d id=%d", m.k, m.id)
 	}
 	client, e := parseHello(m.body)
 	if e != nil {
 		timer.Stop()
-		return e
+		return protocolError("host.hello_payload length=%d", len(m.body))
 	}
 	legacy := s.features()
 	if source, ok := s.Source.(desktop.AuthenticatedTarget); ok {
@@ -270,7 +295,10 @@ func (s *Server) ServeLanes(parent context.Context, streams Lanes) error {
 			return e
 		}
 		if !source.AllowInput() || !(meta.Input.Pointer || meta.Input.Keys) {
-			legacy &^= FeatureInput
+			legacy &^= FeatureInput | FeatureScrollPixels | FeatureScrollWheel120
+		}
+		if !meta.Input.Pointer {
+			legacy &^= FeatureScrollPixels | FeatureScrollWheel120
 		}
 		if !source.AllowInput() || !meta.Input.PhysicalKeys {
 			legacy &^= FeaturePhysicalKeys
@@ -281,22 +309,32 @@ func (s *Server) ServeLanes(parent context.Context, streams Lanes) error {
 	}
 	n := normalized(legacy, s.Config.MaxPixels, s.Config.MaxPayload)
 	n.features &= client.features
+	if !n.features.Has(FeatureInput) {
+		n.features &^= FeatureScrollPixels | FeatureScrollWheel120
+	}
 	if !n.features.Has(FeatureVirtualOutputs) {
 		n.features &^= FeatureVirtualOutputManagement
 	}
 	if !n.features.Has(FeatureSemantic) {
 		n.features &^= FeatureSemanticActions
 	}
+	var preferNative, preferNativeRegion bool
 	if s.Config.VideoProvider != nil && client.features&codecFeatures != 0 && client.features&(FeatureHybridVisual|FeatureNativeVideo) != 0 {
-		offer, region, probeErr := s.probeEncoders(ctx)
+		offer, probeErr := s.probeEncoders(ctx)
 		if probeErr != nil && ctx.Err() != nil {
 			timer.Stop()
 			return ctx.Err()
 		}
-		if selected := selectCodec(offer&client.features, s.videoPreferences()); selected != 0 {
+		if selected := selectCodec(offer.codecs&client.features, s.videoPreferences()); selected != 0 {
 			_, surface := s.Source.(frame.SurfaceSource)
 			_, paired := s.Source.(desktop.VisualSource)
-			nativeAllowed := !s.Config.VideoNative || surface || paired
+			_, snapshot := s.Source.(desktop.SnapshotSource)
+			nativeAllowed := !s.Config.VideoNative || surface || paired || snapshot
+			// Keep the normal CPU-compatible codec offer. Native preference
+			// needs no new wire codec and is safe when the surface disappears.
+			auto := !s.Config.VideoNative && !s.Config.DisableNativePreference && (surface || paired || snapshot)
+			preferNative = auto && offer.native.Has(selected)
+			preferNativeRegion = preferNative && offer.nativeRegions.Has(selected)
 			if nativeAllowed {
 				n.features &^= FeatureNativeVideo | FeatureHybridVisual | FeatureRegionVisual | FeatureRetainedExact
 				if client.features.Has(FeatureNativeVideo) && (!s.Config.VideoNative || surface) {
@@ -307,7 +345,7 @@ func (s *Server) ServeLanes(parent context.Context, streams Lanes) error {
 					if !s.Config.DisableRetainedExact && client.features.Has(FeatureRetainedExact) {
 						n.features |= FeatureRetainedExact
 					}
-					if region&selected != 0 && s.Config.Hybrid.Region != nil && client.features.Has(FeatureRegionVisual) {
+					if offer.regions&selected != 0 && s.Config.Hybrid.Region != nil && client.features.Has(FeatureRegionVisual) {
 						n.features |= FeatureRegionVisual
 					}
 				}
@@ -328,15 +366,23 @@ func (s *Server) ServeLanes(parent context.Context, streams Lanes) error {
 		}
 		if n.features&codecFeatures == 0 {
 			n.features &^= FeatureRegionVisual
+		} else {
+			n.features |= client.features & FeatureRasterAfterVideo
 		}
 	} else {
 		n.features &^= FeatureVisualRaster
 	}
-	if s.Config.Pacing != nil && n.features.Has(FeatureVisualRaster) && client.features.Has(FeaturePictureLatency) {
+	if s.Config.Pacing != nil && !s.Config.DisablePacing && n.features.Has(FeatureVisualRaster) && client.features.Has(FeaturePictureLatency) {
 		n.features |= FeaturePictureLatency
 	}
+	if n.features.Has(FeatureHybridVisual) && client.features.Has(FeatureVisualFeedback) {
+		n.features |= FeatureVisualFeedback
+	}
+	if n.features.Has(FeatureHybridVisual) && client.features.Has(FeatureRepairChunks) {
+		n.features |= FeatureRepairChunks
+	}
 	if !n.features.Has(FeatureHybridVisual) {
-		n.features &^= FeatureRegionVisual | FeatureRetainedExact
+		n.features &^= FeatureRegionVisual | FeatureRetainedExact | FeatureVisualFeedback | FeatureRepairChunks
 	}
 	// Hybrid clients may offer the older exact capability for fallback. Once
 	// hybrid is accepted, only the unified visual credit is used.
@@ -345,6 +391,7 @@ func (s *Server) ServeLanes(parent context.Context, streams Lanes) error {
 	}
 	if n.features.Has(FeatureHybridVisual) {
 		n.features &^= FeatureFrames | FeatureNativeVideo
+		n.features |= client.features & FeatureVisualPause
 		if !n.features.Has(FeatureRetainedExact) {
 			n.features &^= FeatureFrameAnchor | FeatureAnchorSpans
 		}
@@ -360,8 +407,14 @@ func (s *Server) ServeLanes(parent context.Context, streams Lanes) error {
 	if lanes.Picture != nil && client.features.Has(FeaturePictureLane) && n.features&(FeatureFrames|FeatureHybridVisual|FeatureNativeVideo) != 0 {
 		n.features |= FeaturePictureLane
 	}
-	if lanes.Preview != nil && client.features.Has(FeaturePreviewLane) && n.features.Has(FeatureHybridVisual|FeatureVisualRaster|FeatureRetainedExact) {
-		n.features |= FeaturePreviewLane
+	if n.features.Has(FeatureHybridVisual | FeatureVisualRaster | FeatureRetainedExact) {
+		if client.features.Has(FeaturePreviewLane) {
+			if lanes.Preview != nil {
+				n.features |= FeaturePreviewLane
+			}
+		} else {
+			n.features |= client.features & featureLegacyPreview
+		}
 	}
 	n.pixels = min(n.pixels, client.pixels)
 	n.limit = min(n.limit, client.limit)
@@ -414,7 +467,7 @@ func (s *Server) ServeLanes(parent context.Context, streams Lanes) error {
 	} else {
 		lanes.closePicture()
 	}
-	if pictureBind != nil || n.features.Has(FeaturePreviewLane) {
+	if pictureBind != nil || n.features&(FeaturePreviewLane|featureLegacyPreview) != 0 {
 		if previewToken, e = bindServerPicture(sw, pictureBind); e != nil {
 			return e
 		}
@@ -434,6 +487,11 @@ func (s *Server) ServeLanes(parent context.Context, streams Lanes) error {
 	var pictureRequests atomic.Int32
 	var digitizerGeometry geometryLedger
 	var pictureLatency atomic.Int64
+	visuals := newVisualPause(ctx)
+	var feedback *feedbackTracker
+	if n.features.Has(FeatureVisualFeedback) {
+		feedback = &feedbackTracker{}
+	}
 	var wg sync.WaitGroup
 	var preview *previewBacklog
 	if n.features.Has(FeaturePreviewLane) {
@@ -442,9 +500,37 @@ func (s *Server) ServeLanes(parent context.Context, streams Lanes) error {
 			threshold = 32 << 10
 		}
 		preview = &previewBacklog{lane: lanes.Preview, threshold: threshold, changed: make(chan struct{}),
-			nativeSnapshots: s.Config.VideoNative && negotiatedCodec(n.features) != ""}
-		wg.Add(1)
-		go func() { defer wg.Done(); s.sendPreviews(ctx, previewToken, preview) }()
+			nativeSnapshots: (s.Config.VideoNative || preferNative) && negotiatedCodec(n.features) != ""}
+		wg.Go(func() { s.sendPreviews(visuals, previewToken, preview) })
+	}
+	// Legacy peers need reliable picture serials and ACKs, not retained pixels.
+	reliablePreview := preview
+	if n.features.Has(featureLegacyPreview) {
+		reliablePreview = &previewBacklog{changed: make(chan struct{})}
+	}
+	var monitorErr error
+	if monitor := s.Config.MonitorSource; monitor != nil {
+		wg.Go(func() {
+			for {
+				visualCtx, _, err := visuals.wait()
+				if err != nil {
+					return
+				}
+				_, changed, err := desktop.ReadPixels(visualCtx, monitor)
+				if err != nil {
+					if visualCtx.Err() != nil {
+						continue
+					}
+					monitorErr = err
+					stopPeer()
+					return
+				}
+				select {
+				case <-changed:
+				case <-visualCtx.Done():
+				}
+			}
+		})
 	}
 	if pictureSW != sw {
 		// After the binding exchange the peer never sends on the picture
@@ -508,7 +594,7 @@ func (s *Server) ServeLanes(parent context.Context, streams Lanes) error {
 		case controlReplies <- r:
 			return nil
 		default:
-			return fmt.Errorf("%w: control reply window full", ErrProtocol)
+			return protocolError("host.control_reply_window id=%d", id)
 		}
 	}
 	wg.Add(1)
@@ -520,27 +606,43 @@ func (s *Server) ServeLanes(parent context.Context, streams Lanes) error {
 		// picture write completes synchronously before the next encode.
 		var exactScratch []byte
 		rate := newRateController(s.Config)
-		if n.features.Has(FeaturePictureLatency) {
+		if rate != nil {
+			rate.feedback = feedback
+			if n.features.Has(FeatureHybridVisual|FeatureVisualRaster|FeatureOutputSize) && !s.Config.NativeVideoOnly {
+				rate.resolutionSink, _ = s.Source.(desktop.AdaptiveOutputSizer)
+			}
+		}
+		if rate != nil && n.features.Has(FeaturePictureLatency) {
 			rate.latencyOverride = &pictureLatency
 		}
 		ve := videoState{generic: genericEncoder{rate: rate}}
 		defer ve.close()
-		hybrid := hybridState{generic: genericEncoder{rate: rate}, preview: preview}
+		hybrid := hybridState{generic: genericEncoder{rate: rate}, preview: preview, preferNative: preferNative, preferNativeRegion: preferNativeRegion}
 		visualNegotiation := n
-		if preview != nil {
+		if reliablePreview != nil {
 			visualNegotiation.limit -= previewReliableHeader
 		}
+		if n.features.Has(FeatureVisualPause) {
+			visualNegotiation.limit -= 4
+		}
 		defer hybrid.close()
+		var lastEpoch uint32
+		var repairFeedback repairDelivery
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case m := <-work:
+			retryVisual:
+				visualCtx, epoch, waitErr := visuals.wait()
+				if waitErr != nil {
+					return
+				}
 				if rate != nil {
 					rate.beginPicture(time.Now())
 				}
-				if err := rate.wait(ctx); err != nil {
-					return
+				if err := rate.wait(visualCtx); err != nil {
+					goto retryVisual
 				}
 				var workStart time.Time
 				if rate != nil {
@@ -550,21 +652,52 @@ func (s *Server) ServeLanes(parent context.Context, streams Lanes) error {
 				var err error
 				switch m.k {
 				case getFrame:
-					body, err = s.nextFrameInto(ctx, &enc, &baseline, n, exactScratch)
+					body, err = s.nextFrameInto(visualCtx, &enc, &baseline, n, exactScratch)
 				case getVideo:
-					body, err = s.nextVideo(ctx, &ve, n)
+					body, err = s.nextVideo(visualCtx, &ve, n)
 				case getVisual:
-					body, err = s.nextVisual(ctx, &hybrid, &enc, visualNegotiation)
-					if err == nil && preview != nil {
-						id, ok := preview.sent(len(body)+previewReliableHeader+12, hybrid.previous, hybrid.seq)
-						if !ok {
-							stopPeer()
-							return
+					hybrid.resumeRefresh = epoch != lastEpoch
+					if err = rate.applyResolution(visualCtx); err == nil {
+						body, err = s.nextVisual(visualCtx, &hybrid, &enc, visualNegotiation)
+					}
+				}
+				if err != nil && visualCtx.Err() != nil {
+					goto retryVisual
+				}
+				// An encode may have completed while pause was arriving. Keep its
+				// result and its original epoch until resume; dropping it would
+				// invalidate the encoder/decoder reference frame.
+				if visualCtx.Err() != nil {
+					if _, _, waitErr := visuals.wait(); waitErr != nil {
+						return
+					}
+				}
+				payload := body
+				if err == nil && m.k == getVisual {
+					if body[0] != visualRepairChunk {
+						lastEpoch = epoch
+					}
+					// Combine the negotiated headers without copying the picture twice.
+					headerSize := n.limit - visualNegotiation.limit
+					if headerSize != 0 {
+						packet := make([]byte, 0, headerSize+len(body))
+						if reliablePreview != nil {
+							var base frame.PixelFrame
+							if preview != nil {
+								base = hybrid.previous
+							}
+							id, ok := reliablePreview.sent(len(body)+headerSize+12, base, hybrid.seq)
+							if !ok {
+								stopPeer()
+								return
+							}
+							packet = binary.BigEndian.AppendUint64(packet, id)
+							packet = binary.BigEndian.AppendUint64(packet, hybrid.previous.Generation)
 						}
-						header := make([]byte, previewReliableHeader, previewReliableHeader+len(body))
-						binary.BigEndian.PutUint64(header, id)
-						binary.BigEndian.PutUint64(header[8:], hybrid.previous.Generation)
-						body = append(header, body...)
+						if n.features.Has(FeatureVisualPause) {
+							packet = binary.BigEndian.AppendUint32(packet, epoch)
+						}
+						body = append(packet, body...)
 					}
 				}
 				if err == nil && n.features&(FeatureTouch|FeaturePen) != 0 {
@@ -584,16 +717,22 @@ func (s *Server) ServeLanes(parent context.Context, streams Lanes) error {
 				}
 
 				r := resultMessage(m.id, body, err)
+				if feedback != nil && m.k == getVisual && r.k == answer && payload[0] != byte(VisualUnchanged) {
+					repairFeedback.sent(feedback, m.id, len(r.body), payload, time.Now())
+				}
 				if er := pictureSW.send(r.k, r.id, r.body); er != nil {
 					stopPeer()
 					return
 				}
-				if rate != nil && err == nil && len(body) <= n.limit {
-					payload := body
-					if preview != nil && m.k == getVisual {
-						payload = body[previewReliableHeader:]
+				if rate != nil && err == nil && len(body) <= n.limit && (m.k != getVisual || payload[0] != byte(VisualUnchanged)) {
+					if m.k == getVisual && len(payload) > 0 && payload[0] == visualRepairChunk {
+						// A transfer fragment is not a produced display frame.
+						// Cadence/consumer adaptation must not slow a single
+						// exact repair to one fragment per video interval.
+						rate.observeRepairChunk(sentAt, time.Now(), len(body), int(pictureRequests.Load()), hybrid.repair != nil && hybrid.repair.startupProbe)
+					} else {
+						rate.observe(workStart, sentAt, time.Now(), len(body), int(pictureRequests.Load()), lossyPicture(m.k, payload))
 					}
-					rate.observe(workStart, sentAt, time.Now(), len(body), int(pictureRequests.Load()), lossyPicture(m.k, payload))
 				}
 				if m.k == getFrame && err == nil {
 					// Bound retained per-peer memory: exceptional huge
@@ -654,6 +793,9 @@ func (s *Server) ServeLanes(parent context.Context, streams Lanes) error {
 		cancel()
 		lanes.close()
 		wg.Wait()
+		if monitorErr != nil {
+			result = monitorErr
+		}
 		if x, ok := s.Source.(desktop.InputResetter); ok && s.Config.AllowInput {
 			r, c := context.WithTimeout(context.Background(), 500*time.Millisecond)
 			defer c()
@@ -671,19 +813,29 @@ func (s *Server) ServeLanes(parent context.Context, streams Lanes) error {
 			}
 			return e
 		}
-		if m.k == ackVisual {
-			if preview == nil || m.id != 0 || len(m.body) != 8 || !preview.acknowledge(binary.BigEndian.Uint64(m.body)) {
-				return ErrProtocol
+		if m.k == visualFeedback {
+			report, valid := parseFeedback(m.body)
+			if feedback == nil || m.id != 0 || !valid || !feedback.accept(report, time.Now()) {
+				return protocolError("host.visual_feedback id=%d length=%d", m.id, len(m.body))
 			}
 			continue
 		}
-		if m.id == 0 || m.k < getFrame || m.k > setColorDepth && m.k != getDigitizer && m.k != touch && m.k != pen {
-			return ErrProtocol
+		if m.k == ackVisual {
+			if reliablePreview == nil || m.id != 0 || len(m.body) != 8 {
+				return protocolError("host.visual_ack_header id=%d length=%d", m.id, len(m.body))
+			}
+			if err := reliablePreview.acknowledge(binary.BigEndian.Uint64(m.body)); err != nil {
+				return err
+			}
+			continue
+		}
+		if m.id == 0 || m.k < getFrame || m.k > setVisualPaused && m.k != getDigitizer && m.k != touch && m.k != pen {
+			return protocolError("host.request_kind kind=%d id=%d", m.k, m.id)
 		}
 		if isPictureRequest(m.k) {
 			if len(m.body) != 0 {
 				if pictureSW != sw {
-					return ErrProtocol
+					return protocolError("host.picture_request_length kind=%d id=%d length=%d", m.k, m.id, len(m.body))
 				}
 				if e = queueResult(m.id, nil, ErrProtocol); e != nil {
 					return e
@@ -693,7 +845,7 @@ func (s *Server) ServeLanes(parent context.Context, streams Lanes) error {
 			if pictureRequests.Add(1) > int32(window) {
 				pictureRequests.Add(-1)
 				if pictureSW != sw {
-					return fmt.Errorf("%w: picture request window full", ErrProtocol)
+					return protocolError("host.picture_request_window id=%d window=%d", m.id, window)
 				}
 				if e = queueResult(m.id, nil, fmt.Errorf("session: picture request window full")); e != nil {
 					return e
@@ -743,6 +895,15 @@ func (s *Server) ServeLanes(parent context.Context, streams Lanes) error {
 		var err error
 		if m.k == getDigitizer || m.k == touch || m.k == pen {
 			b, err = s.digitizerControl(ctx, n, m, &digitizerGeometry)
+		} else if m.k == setVisualPaused {
+			switch {
+			case !n.features.Has(FeatureVisualPause):
+				err = ErrUnsupported
+			case len(m.body) != 1 || m.body[0] > 1:
+				err = ErrProtocol
+			default:
+				b = binary.BigEndian.AppendUint32(nil, visuals.setPaused(m.body[0] == 1))
+			}
 		} else if m.k == setPictureLatency {
 			switch {
 			case !n.features.Has(FeaturePictureLatency):
@@ -807,7 +968,7 @@ func (s *Server) nextFrameInto(ctx context.Context, enc *FrameEncoder, baseline 
 				if !known {
 					hints = nil
 				}
-				delta := workEnc.planner.Plan(baseline.Buffer, f.Buffer, hints, maxFrameRects, enc.EnableCopy, enc.EnableSparse)
+				delta := workEnc.planner.PlanWithMotionHints(baseline.Buffer, f.Buffer, hints, maxFrameRects, enc.EnableCopy, enc.EnableSparse, f.Motion.Since(prior))
 				copies, repairs, planned = delta.Copies, delta.Repairs, delta.Prepared
 				if delta.Damage != nil {
 					f.DamageBase, f.Damage = prior, delta.Damage
@@ -953,7 +1114,14 @@ func (s *Server) control(ctx context.Context, n negotiation, m message) ([]byte,
 		if e := parseJSON(m.body, &ev); e != nil {
 			return nil, e
 		}
-		if ev.Kind != desktop.Key && ev.Kind != desktop.Pointer {
+		if ev.Kind == desktop.Scroll {
+			if err := ev.ValidateScroll(); err != nil {
+				return nil, ErrProtocol
+			}
+			if !scrollUnits(f).Has(ev.ScrollUnit) || !desktop.ScrollCapabilities(s.Source).Has(ev.ScrollUnit) {
+				return nil, ErrUnsupported
+			}
+		} else if ev.Kind != desktop.Key && ev.Kind != desktop.Pointer {
 			return nil, ErrProtocol
 		}
 		return nil, s.Source.(desktop.InputSink).Input(ctx, ev)

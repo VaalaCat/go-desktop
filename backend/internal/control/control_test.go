@@ -207,3 +207,35 @@ func TestLogicalAliasReleaseAndReset(t *testing.T) {
 		t.Fatalf("modifier reset: %v", r.events)
 	}
 }
+
+type scrollRecorder struct {
+	recorder
+	precise []desktop.Event
+}
+
+func (r *scrollRecorder) ScrollCapabilities() desktop.ScrollUnit { return desktop.ScrollPixels }
+func (r *scrollRecorder) PreciseScroll(_ context.Context, e desktop.Event) error {
+	r.precise = append(r.precise, e)
+	return nil
+}
+
+func TestPreciseScrollKeepsAxesAndHeldButtons(t *testing.T) {
+	ctx := context.Background()
+	r := &scrollRecorder{}
+	g := Geometry{X: -800, W: 800, H: 600}
+	c := NewController(r, image.Pt(1600, 1200), g, func() (Geometry, error) { return g, nil })
+	if err := c.Input(ctx, desktop.Event{Kind: desktop.Pointer, Position: image.Pt(20, 20), Buttons: 1}); err != nil {
+		t.Fatal(err)
+	}
+	e := desktop.ScrollEvent(image.Pt(100, 200), desktop.ScrollPixels, 3, -9)
+	if err := c.Input(ctx, e); err != nil {
+		t.Fatal(err)
+	}
+	if c.buttons != 1 || len(r.precise) != 1 || r.precise[0].Position != image.Pt(-750, 100) || r.precise[0].ScrollX != 3 || r.precise[0].ScrollY != -9 {
+		t.Fatal(c.buttons, r.precise)
+	}
+	e.ScrollUnit = desktop.ScrollWheel120
+	if err := c.Input(ctx, e); !errors.Is(err, desktop.ErrUnsupportedInput) {
+		t.Fatal("unsupported unit", err)
+	}
+}

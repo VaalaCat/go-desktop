@@ -30,6 +30,6 @@ func nativeProvider(ctx context.Context, o nativeOptions) (desktop.Provider, err
 		return nil, fmt.Errorf("windows: virtual display creation requires an externally configured signed IddCx driver; select its active display ID instead")
 	}
 	return prepareNativeProvider(ctx, o, func(o nativeOptions) desktop.Provider {
-		return backend.NewProvider(backend.Options{FPS: o.fps, AllowResize: o.resize, AllowVirtualOutputManagement: o.manageVirtual, NativeSurfaces: o.nativeSurfaces, AllowInput: o.input, AllowClipboard: o.clipboard, IndependentCursor: o.independentCursor, RequireDXGI: o.requireDXGI, ShowsCursor: o.showCursor})
+		return backend.NewProvider(backend.Options{FPS: o.fps, AllowResize: o.resize, AllowVirtualOutputManagement: o.manageVirtual, NativeSurfaces: o.nativeSurfaces, PreferNativeSurfaces: o.optionalRights && !o.cpuCapture, AllowInput: o.input, AllowClipboard: o.clipboard, IndependentCursor: o.independentCursor, RequireDXGI: o.requireDXGI, ShowsCursor: o.showCursor})
 	})
 }

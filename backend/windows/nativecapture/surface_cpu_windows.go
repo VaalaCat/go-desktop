@@ -216,6 +216,7 @@ func (c *capture) VisualSnapshot(ctx context.Context) (frame.PixelFrame, frame.S
 		return fail(err)
 	}
 	p.Sequence, p.Time = f.Sequence, f.Time
+	p.Motion = frame.NewMotionHints(c.cpu.Sequence, f.Motion.Since(c.cpu.Sequence))
 	p.DamageBase = 0
 	p.Damage = nil
 	p.DamageTrail = nil

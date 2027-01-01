@@ -4,8 +4,10 @@ package main
 
 import (
 	"image"
+	"math"
 	"strconv"
 	"syscall/js"
+	"time"
 
 	"github.com/VaalaCat/go-desktop/frame"
 	"github.com/VaalaCat/go-desktop/media"
@@ -70,7 +72,11 @@ func rgbaVisualRect(buffer *frame.Buffer, r image.Rectangle) map[string]any {
 func desktopVisual(v native.VisualUpdate) map[string]any {
 	sz := v.Size()
 	full := v.Mode == native.VisualLossless && v.Reset
-	out := map[string]any{"width": sz.X, "height": sz.Y, "isFullFrame": full, "isPreviewOnly": v.Mode == native.VisualPreview, "sequence": strconv.FormatUint(v.Sequence(), 10)}
+	out := map[string]any{"width": sz.X, "height": sz.Y, "isFullFrame": full, "isPreviewOnly": v.Mode == native.VisualPreview, "sequence": strconv.FormatUint(v.Sequence(), 10), "deliveryID": float64(v.DeliveryID)}
+	out["resumeID"], out["unchanged"] = float64(v.ResumeID), v.Mode == native.VisualUnchanged
+	if !v.ReceivedAt.IsZero() {
+		out["receiveAgeMs"] = float64(time.Since(v.ReceivedAt)) / float64(time.Millisecond)
+	}
 	rects := []any{}
 	switch v.Mode {
 	case native.VisualLossless, native.VisualRegion:
@@ -104,7 +110,11 @@ func desktopVisual(v native.VisualUpdate) map[string]any {
 		}
 		for _, t := range p.Rects {
 			r := visualRect(t.Rect)
-			r["kind"], r["data"] = "jpeg", jsBytes(t.Data)
+			kind := "jpeg"
+			if t.Codec == native.RasterPNG {
+				kind = "png"
+			}
+			r["kind"], r["data"] = kind, jsBytes(t.Data)
 			tiles = append(tiles, r)
 		}
 		out["preview"] = map[string]any{"reset": p.Reset, "clear": clear, "rects": tiles}
@@ -133,6 +143,20 @@ func bindModernNative(obj js.Value) {
 			return createNative(c.create(a[0].Int(), a[1].Int(), a[2].Bool(), opt))
 		})
 	}
+	bind(obj, "reportNativePresentation", 3, func(a []js.Value) any {
+		s, ok := nativeGet(a)
+		if !ok || a[1].Type() != js.TypeNumber || a[2].Type() != js.TypeNumber {
+			return -1
+		}
+		id, stage := a[1].Float(), a[2].Float()
+		if id < 1 || id > math.MaxUint32 || math.Trunc(id) != id || stage != float64(native.VisualSubmitted) && stage != float64(native.VisualPresented) {
+			return -1
+		}
+		if err := s.ReportPresentation(uint32(id), native.VisualStage(stage)); err != nil {
+			return inputResult(err)
+		}
+		return 0
+	})
 	bind(obj, "nextVisual", 1, func(a []js.Value) any {
 		s, ok := nativeGet(a)
 		if !ok {

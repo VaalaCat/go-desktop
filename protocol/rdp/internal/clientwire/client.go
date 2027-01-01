@@ -30,6 +30,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gen2brain/rdp/bitmap"
@@ -115,6 +116,7 @@ type Client struct {
 	height  uint16
 	scale   uint32
 	active  bool
+	hwheel  atomic.Bool
 	shareID uint32
 
 	conn    net.Conn

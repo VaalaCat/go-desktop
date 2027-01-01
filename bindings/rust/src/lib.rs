@@ -12,7 +12,7 @@ use wasmtime_wasi::{
 
 mod native;
 pub use native::{
-    ClipboardContent, NativeClipboard, NativeFeatures, NativeInput, NativeVideoPacket, NativeVisualUpdate, NativeRegion, VideoCodec, NativeVideoPacketV2, NativeVisualUpdateV2, NativeExtensionFeatures, NativeExtensionResult, NativeVisualMode, NativeLane, NativeLaneOptions, NativeLaneInfo, NativeRasterUpdate, NativePreviewUpdate, NativeRasterTile, RasterCodec,
+    ClipboardContent, NativeClipboard, NativeFeatures, NativeInput, NativeScroll, NativeScrollUnit, NativeVideoPacket, NativeVisualUpdate, NativeRegion, VideoCodec, NativeVideoPacketV2, NativeVisualUpdateV2, NativeExtensionFeatures, NativeExtensionResult, NativeVisualMode, NativeLane, NativeLaneOptions, NativeLaneInfo, NativeRasterUpdate, NativePreviewUpdate, NativeRasterTile, RasterCodec, PresentationStage,
 };
 
 const MAX_PIXELS: u32 = 16 * 1024 * 1024;

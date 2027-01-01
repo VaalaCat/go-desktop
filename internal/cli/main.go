@@ -105,11 +105,17 @@ func (c *command) serveSyntheticStdio(parent context.Context, args []string) err
 	videoMode := fs.String("video", "off", "off, h264, adaptive, region, multi or multi-adaptive (Session); optional hardware build")
 	bitrate := fs.Int("bitrate", 4_000_000, "video bit/s")
 	codecs := fs.String("codecs", "", "ordered Session video codecs (default h264,h265,av1)")
-	pictureLatency := fs.Duration("picture-latency", 0, "Session auto: opt into earlier lossy JPEG under sustained congestion (e.g. 120ms; 0 disables)")
+	pictureLatency := fs.Duration("picture-latency", 0, "Session auto: automatic when omitted; explicit duration favors latency (e.g. 120ms); explicit 0 disables latency objective")
 	videoNode := fs.String("video-render-node", "", "explicit Linux hardware codec render node")
 	if e := cliconfig.Parse(fs, args); e != nil {
 		return e
 	}
+	// Visit includes command flags, environment and JSON resolved by
+	// cliconfig; preserve explicit off/zero at every configuration level.
+	if *proto == "session" && !flagWasSet(fs, "video") {
+		*videoMode = "auto"
+	}
+
 	if *jpegQuality < 0 || *jpegQuality > 100 {
 		return fmt.Errorf("jpeg-quality must be 0..100")
 	}
@@ -201,8 +207,9 @@ func (c *command) serveSyntheticStdio(parent context.Context, args []string) err
 		if err := configureSessionVideo(ctx, &scfg, c.video, c.log, *videoMode, *codecs, *videoNode, float64(max(1, *fps)), *bitrate); err != nil {
 			return err
 		}
-		if *pictureLatency > 0 {
+		if *videoMode == "auto" && flagWasSet(fs, "picture-latency") {
 			scfg.Pacing.TargetPictureLatency = *pictureLatency
+			scfg.Pacing.DisablePictureLatency = *pictureLatency == 0
 		}
 		return c.servePeerStdio(ctx, source, scfg)
 	}

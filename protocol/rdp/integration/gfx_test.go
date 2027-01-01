@@ -139,7 +139,7 @@ func testRealRDPGFXLossless(t *testing.T, first, second *frame.Buffer, hint ...i
 		t.Fatal(e)
 	}
 	counted := &countedRDPConn{Conn: conn}
-	c, e := client.Connect(ctx, fragmentConn{counted}, client.ClientConfig{Username: "fixture", Password: "test-only", CertificateFingerprint: pin, Width: first.Width, Height: first.Height, EnableGFX: true})
+	c, e := client.Connect(ctx, fragmentConn{counted}, client.ClientConfig{Username: "fixture", Password: "test-only", CertificateFingerprint: pin, Width: first.Width, Height: first.Height})
 	if e != nil {
 		t.Fatal(e)
 	}

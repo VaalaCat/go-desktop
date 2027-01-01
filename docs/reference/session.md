@@ -111,6 +111,13 @@ They do not alter the exact frame or its checksum. On return to lossless,
 reconstructed `Frame`, even when the repair is a delta on the wire. An idle
 repair can have the same sequence as the last raster update.
 
+Bit 50 (`FeatureRasterAfterVideo`) lets a hybrid sender transmit raster damage
+immediately after full-frame video. It requires `FeatureVisualRaster` and a
+negotiated video codec. Only request it if the viewer presents the video
+before drawing the raster damage over it. Without this bit, the sender must
+return to lossless before sending raster damage. A region video always
+requires a lossless repair before raster damage, regardless of this bit.
+
 ## Optional extensions
 
 - File clipboard: use explicit host-owned source/sink interfaces, stage and
@@ -268,10 +275,12 @@ single-stream API. The default WASM viewer and CLI use the single-stream path; e
 JS/WASM and WASI hosts may supply independent lanes through the additive
 [host bindings](../guides/session-lanes.md#foreign-runtime-and-embedding).
 
-### Optional JPEG preview lane
+### Optional raster preview lane
 
-Feature bit 37 requires HybridVisual, VisualRaster and RetainedExact, plus
-an authenticated host-supplied `PreviewLane`. PictureLane is optional.
+Feature bit 46 requires HybridVisual, VisualRaster and RetainedExact, plus an
+authenticated host-supplied `PreviewLane`. Bit 37 is reserved for the older
+v0.2.2 format; mixed-version peers use only the negotiated reliable channels.
+PictureLane is optional.
 Preview and the larger reliable credit window can be used together. A
 session nonce is exchanged on Control even when there is no Picture lane.
 
@@ -284,12 +293,35 @@ The reply ID is separate from the capture sequence so same-sequence
 exact repairs have their own ACK.
 
 Independent preview messages carry a 16-byte nonce, source sequence and
-geometry generation (u64 each), and width and height (u16 each). Each
-following record has a 128-pixel grid origin (two u16s), JPEG length (u32)
-and JPEG bytes. Fields are big-endian. Several grid cells fit in one
-message. Preview never consumes reliable picture credit or changes a
-reference frame. The receiver accepts newer cells in the current geometry
-and clears them when the reliable stream reaches their sequence.
+geometry generation (u64 each), width and height (u16 each), cell side
+(u16: 32, 64 or 128 pixels), and a monotonically increasing grid epoch
+(u32, nonzero). Each following record has a grid origin (two u16s),
+RasterCodec (u8: 1 JPEG, 2 PNG), payload length (u32) and image bytes.
+Fields are big-endian. Several grid cells fit in one message. A constrained
+message limit selects smaller independently coded cells, without
+fragmenting a cell across datagrams. Structured UI is prioritized and PNG
+keeps exact pixels when it fits; oversized cells cannot block subsequent
+cells. Preview never consumes reliable picture credit or changes a
+reference frame. A newer grid epoch resets the overlay and rejects late
+datagrams from the older grid. The receiver accepts newer cells in the
+current geometry and clears them when the reliable stream reaches their
+sequence. An older reliable full frame must not erase newer overlay cells.
+
+### Pause and resume visuals
+
+Feature bit 47 requires HybridVisual. Control kind 43 takes one byte (1 to
+pause, 0 to resume). The response is a big-endian u32 resume ID, initially
+zero, incremented once on each transition from paused to playing. Repeated
+requests for the same state have no effect. Clipboard, cursor and control
+stay connected. A reliable reply already on the wire is not truncated.
+
+With this feature, each successful reliable visual carries its four-byte
+resume ID after any Preview reliable header and before the visual payload.
+Mode 7 (`VisualUnchanged`, one zero payload byte) confirms that the retained
+picture is still current without advancing its sequence or including pixel
+data. The consumer keeps applying ordered updates, and resumes input only
+after the matching reliable update has been rendered or the unchanged
+confirmation arrives. Peers without the feature use the original framing.
 
 ### Motion masks
 
@@ -354,3 +386,20 @@ confirms it is still needed. The seed represents all original pixels;
 hashes only nominate rows that must compare byte-for-byte before sharing.
 The immutable reference and its position index are separate, so compaction
 does not pin the original capture or mutate the displayed canvas.
+
+### Supersedable exact transfer
+
+Feature bit 43 (`FeatureRepairChunks`) is negotiated with HybridVisual.
+With an active latency objective and observed transport pressure, an exact
+restoration can be split across reliable `getVisual` replies. Internal mode
+6 starts with the normal visual header, followed by the exact payload's
+total length and the current byte offset (two big-endian `u32` values), then
+a nonempty contiguous portion of that payload. A new offset-zero transfer or
+a normal visual supersedes incomplete bytes. Offsets must be consecutive,
+and total length must fit the negotiated limit excluding the visual header.
+The receiver validates and applies the complete ordinary exact payload only
+at the last fragment. Fragments are not public `VisualUpdate` values, do not
+advance the visible sequence, and do not mutate exact decoder state. With
+the preview lane, every fragment is acknowledged for bandwidth accounting;
+only the last committed fragment has presentation feedback, measured from
+the start of the complete transfer.

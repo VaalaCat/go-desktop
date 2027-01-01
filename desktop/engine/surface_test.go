@@ -152,3 +152,51 @@ func TestCoherentPairEngineSequenceAndLease(t *testing.T) {
 		t.Fatal("lease leak")
 	}
 }
+
+// A display view used by ordinary hybrid remote-desktop callers retains
+// the native lease only at a same-acquisition identity transform. A manual
+// or adaptive geometry/color change remains a normal exact CPU snapshot.
+func TestScaledViewportCoherentPairAndFallback(t *testing.T) {
+	ctx := t.Context()
+	p := &pairProvider{provider: &provider{}}
+	s, err := Open(ctx, p, desktop.Spec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	v := s.AttachScaledViewport(true)
+	defer v.Close()
+	first, _, err := desktop.ReadSnapshot(ctx, v, frame.SnapshotPaired)
+	if err != nil || first.Surface == nil || first.Size != image.Pt(4, 4) || first.InputGeneration == 0 {
+		t.Fatal(first, err)
+	}
+	if desc, e := first.Surface.Desc(); e != nil || desc.Size != first.Size {
+		t.Fatal(desc, e)
+	}
+	defer first.Close()
+	if err = v.(desktop.AdaptiveOutputSizer).SetAdaptiveOutputScale(ctx, 50); err != nil {
+		t.Fatal(err)
+	}
+	small, _, err := desktop.ReadSnapshot(ctx, v, frame.SnapshotPaired)
+	if err != nil || small.Surface != nil || small.Size != image.Pt(2, 2) || small.Generation <= first.Generation || small.InputGeneration != first.InputGeneration {
+		t.Fatal(small, err)
+	}
+	if err = v.(desktop.AdaptiveOutputSizer).SetAdaptiveOutputScale(ctx, 100); err != nil {
+		t.Fatal(err)
+	}
+	full, _, err := desktop.ReadSnapshot(ctx, v, frame.SnapshotPaired)
+	if err != nil || full.Surface == nil || full.Sequence <= small.Sequence || full.Generation <= small.Generation || full.InputGeneration != first.InputGeneration {
+		t.Fatal(full, err)
+	}
+	full.Close()
+	if p.released.Load() != 1 {
+		t.Fatal("incorrect native lease ownership", p.released.Load())
+	}
+	if err = v.(desktop.ColorDepthSetter).SetColorDepth(ctx, frame.ColorDepthRGB565); err != nil {
+		t.Fatal(err)
+	}
+	reduced, _, err := desktop.ReadSnapshot(ctx, v, frame.SnapshotPaired)
+	if err != nil || reduced.Surface != nil {
+		t.Fatal("wrong surface for reduced color", err)
+	}
+}

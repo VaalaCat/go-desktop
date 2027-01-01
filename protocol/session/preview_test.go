@@ -16,19 +16,21 @@ import (
 	"github.com/VaalaCat/go-desktop/backend/memory"
 	"github.com/VaalaCat/go-desktop/codec/video"
 	"github.com/VaalaCat/go-desktop/frame"
+	"github.com/VaalaCat/go-desktop/internal/visual"
 	"github.com/VaalaCat/go-desktop/media"
 )
 
 type testPreviewLane struct {
-	mu      sync.Mutex
-	limit   int
-	blocked bool
-	drop    bool
-	dropped chan struct{}
-	changed chan struct{}
-	packets chan []byte
-	done    chan struct{}
-	once    sync.Once
+	mu               sync.Mutex
+	limit            int
+	blocked          bool
+	drop             bool
+	dropEvery, sends int
+	dropped          chan struct{}
+	changed          chan struct{}
+	packets          chan []byte
+	done             chan struct{}
+	once             sync.Once
 }
 
 func (l *testPreviewLane) MaxDatagramSize() int { l.mu.Lock(); defer l.mu.Unlock(); return l.limit }
@@ -62,7 +64,8 @@ func (l *testPreviewLane) TrySend(p []byte) bool {
 	if l.blocked || len(p) > l.limit {
 		return false
 	}
-	if l.drop {
+	l.sends++
+	if l.drop || l.dropEvery > 0 && l.sends%l.dropEvery == 1 {
 		select {
 		case l.dropped <- struct{}{}:
 		default:
@@ -95,6 +98,8 @@ func previewPacket(t *testing.T, g previewGeometry, seq uint64, os ...image.Poin
 	binary.BigEndian.PutUint64(raw[laneNonceBytes+8:], g.generation)
 	binary.BigEndian.PutUint16(raw[laneNonceBytes+16:], uint16(g.size.X))
 	binary.BigEndian.PutUint16(raw[laneNonceBytes+18:], uint16(g.size.Y))
+	binary.BigEndian.PutUint16(raw[laneNonceBytes+20:], previewSide)
+	binary.BigEndian.PutUint32(raw[laneNonceBytes+22:], 1)
 	for _, o := range os {
 		raw = binary.BigEndian.AppendUint16(raw, uint16(o.X))
 		raw = binary.BigEndian.AppendUint16(raw, uint16(o.Y))
@@ -102,6 +107,7 @@ func previewPacket(t *testing.T, g previewGeometry, seq uint64, os ...image.Poin
 		if err := jpeg.Encode(&b, image.NewGray(g.cell(o)), nil); err != nil {
 			t.Fatal(err)
 		}
+		raw = append(raw, byte(RasterJPEG))
 		raw = binary.BigEndian.AppendUint32(raw, uint32(b.Len()))
 		raw = append(raw, b.Bytes()...)
 	}
@@ -154,6 +160,140 @@ type previewDelayedConn struct {
 func (c previewDelayedConn) Write(p []byte) (int, error) {
 	if *c.delay {
 		time.Sleep(300 * time.Millisecond)
+	}
+	return c.Conn.Write(p)
+}
+
+// TestPreviewLaneNegotiation checks the wire offer and fallback without preview.
+func TestPreviewLaneNegotiation(t *testing.T) {
+	const oldPreview, typedPreview = uint64(1 << 37), uint64(1 << 46)
+	for _, tc := range []struct {
+		name   string
+		legacy bool
+	}{
+		{"typed preview", false},
+		{"both offers prefer typed preview", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			base := solid(t, 32, 24, 7)
+			source, err := memory.New(base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer source.Close()
+			a, b := net.Pipe()
+			newLane := func() *testPreviewLane {
+				return &testPreviewLane{done: make(chan struct{}), changed: make(chan struct{})}
+			}
+			serverLane, clientLane := newLane(), newLane()
+			offer := make(chan uint64, 1)
+			conn := previewHelloConn{Conn: b, features: func(bits uint64) uint64 {
+				offer <- bits
+				if tc.legacy {
+					return bits | oldPreview
+				}
+				return bits
+			}}
+			done := make(chan error, 1)
+			go func() {
+				done <- NewServer(source, ServerConfig{TrustedStream: true, AllowJPEG: true}).ServeLanes(ctx, Lanes{Control: a, Preview: serverLane})
+			}()
+			defer func() { _ = a.Close(); <-done }()
+			c, err := ConnectLanes(ctx, Lanes{Control: conn, Preview: clientLane}, ClientConfig{TrustedStream: true, Requested: FeatureHybridVisual | FeatureVisualRaster})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			if bits := <-offer & (oldPreview | typedPreview); bits != typedPreview {
+				t.Fatalf("wire preview offer %x", bits)
+			}
+			if bits := uint64(c.Features()) & (oldPreview | typedPreview); bits != typedPreview {
+				t.Fatalf("negotiated preview %x", bits)
+			}
+			v, err := c.NextVisual(ctx)
+			if err != nil || v.Size() != base.Bounds().Size() {
+				t.Fatalf("first visual: %v, %v", v.Size(), err)
+			}
+
+		})
+	}
+}
+
+// TestLegacyPreviewReliablePictures exercises the framing used by released Web clients.
+func TestLegacyPreviewReliablePictures(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	src, err := memory.New(solid(t, 32, 24, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	a, b := net.Pipe()
+	lane := &testPreviewLane{limit: 1200, changed: make(chan struct{}), done: make(chan struct{}), packets: make(chan []byte, 16)}
+	done := make(chan error, 1)
+	go func() {
+		done <- NewServer(src, ServerConfig{TrustedStream: true, AllowJPEG: true}).ServeLanes(ctx, Lanes{Control: a, Preview: lane})
+	}()
+	defer func() { b.Close(); <-done }()
+	context.AfterFunc(ctx, func() { b.Close() })
+	sw := &stream{ReadWriteCloser: b, limit: MaxPayloadBytes}
+	const legacy = Features(1 << 37)
+	n := normalized(FeatureHybridVisual|FeatureVisualRaster|FeatureRetainedExact, 0, 0)
+	n.features |= legacy
+	if err := sw.send(hello, 0, n.marshal()); err != nil {
+		t.Fatal(err)
+	}
+	m, err := sw.read(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err = parseHello(m.body)
+	if err != nil || !n.features.Has(legacy) || n.features.Has(FeaturePreviewLane) {
+		t.Fatalf("legacy hello: %+v, %v", n, err)
+	}
+	if _, err := bindClientPicture(sw, nil); err != nil {
+		t.Fatal(err)
+	}
+	var dec FrameDecoder
+	for i := uint32(1); i <= 12; i++ {
+		if i > 1 {
+			if err := src.Publish(solid(t, 32, 24, byte(i))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := sw.send(getVisual, i, nil); err != nil {
+			t.Fatal(err)
+		}
+		m, err := sw.read(false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.k != answer || m.id != i || len(m.body) < previewReliableHeader+visualHeader || binary.BigEndian.Uint64(m.body) != uint64(i) || m.body[previewReliableHeader] != byte(VisualLossless) {
+			t.Fatalf("invalid reliable picture %d: kind=%d id=%d len=%d", i, m.k, m.id, len(m.body))
+		}
+		if _, err := dec.Apply(m.body[previewReliableHeader+visualHeader:]); err != nil {
+			t.Fatal(err)
+		}
+		if err := sw.send(ackVisual, 0, binary.BigEndian.AppendUint64(nil, uint64(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(lane.packets) != 0 {
+		t.Fatal("legacy peer received preview datagrams")
+	}
+}
+
+type previewHelloConn struct {
+	net.Conn
+	features func(uint64) uint64
+}
+
+func (c previewHelloConn) Write(p []byte) (int, error) {
+	if len(p) == 60 && p[0] == byte(hello) {
+		p = bytes.Clone(p)
+		binary.BigEndian.PutUint64(p[44:], c.features(binary.BigEndian.Uint64(p[44:])))
 	}
 	return c.Conn.Write(p)
 }
@@ -365,7 +505,7 @@ func TestPreviewCongestionRelease(t *testing.T) {
 				}
 				go func() {
 					defer close(done)
-					_ = NewServer(src, ServerConfig{TrustedStream: true, Hybrid: &AdaptiveVideoPolicy{}, AllowJPEG: true}).ServeLanes(ctx, Lanes{Control: a, Preview: lane})
+					_ = NewServer(src, ServerConfig{TrustedStream: true, Hybrid: &AdaptiveVideoPolicy{}, AllowJPEG: true, DisablePacing: true}).ServeLanes(ctx, Lanes{Control: a, Preview: lane})
 				}()
 				defer func() { stop(); a.Close(); <-done }()
 				c, err := ConnectLanes(ctx, Lanes{Control: previewAckGate{Conn: b, drop: true}, Preview: lane}, ClientConfig{TrustedStream: true, PictureWindow: 8, Requested: FeatureHybridVisual | FeatureVisualRaster | FeatureRetainedExact})
@@ -470,7 +610,7 @@ func TestPreviewContinuesAfterAdaptiveCreditShrinks(t *testing.T) {
 		lane := &testPreviewLane{limit: 32 << 10, changed: make(chan struct{}), done: make(chan struct{}), packets: make(chan []byte, 64)}
 		go func() {
 			defer close(done)
-			_ = NewServer(src, ServerConfig{TrustedStream: true, Hybrid: &AdaptiveVideoPolicy{}, AllowJPEG: true}).ServeLanes(ctx, Lanes{Control: a, Preview: lane})
+			_ = NewServer(src, ServerConfig{TrustedStream: true, Hybrid: &AdaptiveVideoPolicy{}, AllowJPEG: true, DisablePacing: true}).ServeLanes(ctx, Lanes{Control: a, Preview: lane})
 		}()
 		defer func() { stop(); a.Close(); <-done }()
 		c, err := ConnectLanes(ctx, Lanes{Control: previewAckGate{Conn: b, delay: 75 * time.Millisecond}, Preview: lane}, ClientConfig{TrustedStream: true, PictureWindow: 8, PictureBytesTarget: 256 << 10, Requested: FeatureHybridVisual | FeatureVisualRaster | FeatureRetainedExact})
@@ -657,5 +797,166 @@ func TestPreviewWithoutConnectionKeepsRasterIdleRepair(t *testing.T) {
 		if time.Since(start) != 250*time.Millisecond || repair.Sequence() != jpeg.Sequence() || !bytes.Equal(repair.Frame.Buffer.Pix, last.Pix) {
 			t.Fatalf("idle repair after %v, seq %d (JPEG seq %d)", time.Since(start), repair.Sequence(), jpeg.Sequence())
 		}
+	})
+}
+
+// A real colored glyph-like pattern is intentionally lossless-friendly and
+// a neighboring photo-like region has high color diversity.
+func previewMixedFixture(t *testing.T, width, height, textWidth int) *frame.Buffer {
+	b := noisyVisual(solid(t, width, height, 0), image.Rect(0, 0, width, height), 21)
+	for y := 0; y < height; y++ {
+		for x := 0; x < textWidth; x++ {
+			p := []byte{24, 32, 40, 255}
+			if y%13 < 8 && x%11 < 3 {
+				p = []byte{210, 130, 34, 255}
+			}
+			copy(b.Row(y, x, 1), p)
+		}
+	}
+	return b
+}
+
+func TestPreviewRasterFitsMTUAndDoesNotStarveText(t *testing.T) {
+	f := frame.PixelFrame{Buffer: previewMixedFixture(t, 64, 32, 32), Sequence: 2, Generation: 1}
+	g := geometryOf(f)
+	photo, text := image.Pt(32, 0), image.Pt(0, 0)
+	seen := map[image.Point]previewCell{photo: {content: visual.Continuous}, text: {content: visual.Structured}}
+	// Narrow message budget cannot fit random JPEG even at low quality,
+	// but should still deliver the smaller structured tile behind it.
+	raw, processed, painted := packPreview(f, g, 32, 1, [laneNonceBytes]byte{}, 650, []image.Point{photo, text}, seen)
+	if processed != 2 || len(painted) != 1 || painted[0] != text || len(raw) > 650 {
+		t.Fatal(processed, painted, len(raw))
+	}
+	r := newPreviewReceiver()
+	r.confirm(g, 1)
+	r.feed(raw, [laneNonceBytes]byte{})
+	u := r.take()
+	if u == nil || len(u.Rects) != 1 || u.Rects[0].Codec != RasterPNG {
+		t.Fatal(u)
+	}
+	img, err := u.Rects[0].Decode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for y := 0; y < 32; y++ {
+		for x := 0; x < 32; x++ {
+			want := f.Buffer.Row(y, x, 1)
+			r, g, b, a := img.At(x, y).RGBA()
+			if byte(r>>8) != want[2] || byte(g>>8) != want[1] || byte(b>>8) != want[0] || byte(a>>8) != 255 {
+				t.Fatal("text was not exact", x, y)
+			}
+		}
+	}
+	raw, _, painted = packPreview(f, g, 32, 1, [laneNonceBytes]byte{}, 1200, []image.Point{photo}, seen)
+	if len(painted) != 1 || len(raw) > 1200 {
+		t.Fatal("photo could not fit ordinary QUIC MTU", len(raw))
+	}
+	t.Logf("650-byte message kept colored text exact; photo fits 1200-byte message (%d bytes)", len(raw))
+}
+
+func TestPreviewLayoutEpochRejectsReorderingAndOldReliableDoesNotClear(t *testing.T) {
+	f := frame.PixelFrame{Buffer: previewMixedFixture(t, 128, 128, 128), Sequence: 4, Generation: 7}
+	g := geometryOf(f)
+	token := [laneNonceBytes]byte{}
+	seen := map[image.Point]previewCell{image.Point{}: {content: visual.Structured}}
+	one, _, _ := packPreview(f, g, 128, 1, token, 8192, []image.Point{{}}, seen)
+	two, _, _ := packPreview(f, g, 32, 2, token, 1200, []image.Point{{}}, seen)
+	r := newPreviewReceiver()
+	r.confirm(g, 1)
+	r.feed(one, token)
+	if u := r.take(); u == nil || !u.Reset || u.Rects[0].Rect.Dx() != 128 {
+		t.Fatal(u)
+	}
+	r.feed(two, token)
+	if u := r.take(); u == nil || !u.Reset || u.Rects[0].Rect.Dx() != 32 {
+		t.Fatal(u)
+	}
+	r.feed(one, token)
+	if u := r.take(); u != nil {
+		t.Fatal("old layout resurfaced", u)
+	}
+	if u := r.confirm(g, 3); u != nil {
+		t.Fatal("older reliable visual cleared new preview", u)
+	}
+	if u := r.confirm(g, 4); u == nil || len(u.Clear) != 1 || u.Clear[0].Dx() != 32 {
+		t.Fatal("exact repair didn't clear current layout", u)
+	}
+}
+
+func TestPreviewMixedRasterUnderLossAndMTU(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+		defer cancel()
+		base := solid(t, 480, 320, 0)
+		src, _ := memory.New(base)
+		defer src.Close()
+		a, b := net.Pipe()
+		delay := false
+		lane := &testPreviewLane{limit: 1200, dropEvery: 3, dropped: make(chan struct{}, 64), changed: make(chan struct{}), done: make(chan struct{}), packets: make(chan []byte, 128)}
+		done := make(chan error, 1)
+		go func() {
+			done <- NewServer(src, ServerConfig{TrustedStream: true, Hybrid: &AdaptiveVideoPolicy{}, AllowJPEG: true}).ServeLanes(ctx, Lanes{Control: previewDelayedConn{a, &delay}, Preview: lane})
+		}()
+		defer func() { cancel(); a.Close(); <-done }()
+		c, err := ConnectLanes(ctx, Lanes{Control: b, Preview: lane}, ClientConfig{TrustedStream: true, PictureWindow: 8, Requested: FeatureHybridVisual | FeatureVisualRaster | FeatureRetainedExact})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		if !c.Features().Has(FeaturePreviewLane) {
+			t.Fatal("typed preview not negotiated")
+		}
+		first, err := c.NextVisual(ctx)
+		if err != nil || first.Mode != VisualLossless {
+			t.Fatal(first.Mode, err)
+		}
+		synctest.Wait()
+		delay = true
+		mixed := previewMixedFixture(t, 480, 320, 128)
+		if err := src.Publish(mixed); err != nil {
+			t.Fatal(err)
+		}
+		var pngCount, jpegCount int
+		for {
+			v, err := c.NextVisual(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if v.Preview != nil {
+				for _, r := range v.Preview.Rects {
+					if r.Rect.Dx() > 32 || r.Rect.Dy() > 32 {
+						t.Fatal("MTU grid didn't shrink", r.Rect)
+					}
+					if r.Codec == RasterPNG {
+						pngCount++
+						img, err := r.Decode()
+						if err != nil {
+							t.Fatal(err)
+						}
+						for y := 0; y < r.Rect.Dy(); y++ {
+							for x := 0; x < r.Rect.Dx(); x++ {
+								want := mixed.Row(r.Rect.Min.Y+y, r.Rect.Min.X+x, 1)
+								rr, gg, bb, _ := img.At(x, y).RGBA()
+								if byte(rr>>8) != want[2] || byte(gg>>8) != want[1] || byte(bb>>8) != want[0] {
+									t.Fatal("nonexact PNG")
+								}
+							}
+						}
+					} else if r.Codec == RasterJPEG {
+						jpegCount++
+					}
+				}
+			}
+			if v.Mode == VisualLossless && v.Sequence() >= 2 {
+				if !bytes.Equal(v.Frame.Buffer.Pix, mixed.Pix) {
+					t.Fatal("loss damaged reliable exact reference")
+				}
+				break
+			}
+		}
+		if pngCount == 0 || jpegCount == 0 || len(lane.dropped) == 0 {
+			t.Fatal("missing mixed/loss coverage", pngCount, jpegCount, len(lane.dropped))
+		}
+		t.Logf("1200B datagrams, deterministic 1-in-3 loss: %d exact structured tiles and %d photo tiles received; final pixel-exact", pngCount, jpegCount)
 	})
 }

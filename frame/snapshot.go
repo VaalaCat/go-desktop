@@ -29,14 +29,18 @@ type Snapshot struct {
 	Sequence uint64
 	// Generation changes when the engine replaces its source. Use it to
 	// invalidate display transforms, semantic overlays and retained hints.
-	Generation  uint64
-	Time        time.Time
-	Size        image.Point
-	DamageBase  uint64
-	Damage      []image.Rectangle
-	DamageTrail []DamageSpan
-	Pixels      PixelReader
-	Surface     *Surface
+	Generation uint64
+	// InputGeneration tracks source geometry for scaled views, independently
+	// of the presentation generation.
+	InputGeneration uint64
+	Time            time.Time
+	Size            image.Point
+	DamageBase      uint64
+	Damage          []image.Rectangle
+	DamageTrail     []DamageSpan
+	Motion          MotionHints
+	Pixels          PixelReader
+	Surface         *Surface
 }
 
 // NewSnapshot joins representations only when their source sequence, capture
@@ -57,23 +61,23 @@ func NewSnapshot(p PixelFrame, native SurfaceFrame) (Snapshot, error) {
 				return Snapshot{}, ErrIncoherentSnapshot
 			}
 		}
-		return Snapshot{Sequence: p.Sequence, Generation: p.Generation, Time: p.Time, Size: bounds.Size(), DamageBase: p.DamageBase, Damage: p.Damage, DamageTrail: p.DamageTrail, Pixels: p.Buffer, Surface: native.Surface}, nil
+		return Snapshot{Sequence: p.Sequence, Generation: p.Generation, InputGeneration: p.InputGeneration, Time: p.Time, Size: bounds.Size(), DamageBase: p.DamageBase, Damage: p.Damage, DamageTrail: p.DamageTrail, Motion: p.Motion, Pixels: p.Buffer, Surface: native.Surface}, nil
 	}
 	d, e := native.Surface.Desc()
 	if e != nil {
 		return Snapshot{}, e
 	}
-	return Snapshot{Sequence: native.Sequence, Time: native.Time, Size: d.Size, DamageBase: native.DamageBase, Damage: native.Damage, DamageTrail: native.DamageTrail, Surface: native.Surface}, nil
+	return Snapshot{Sequence: native.Sequence, Time: native.Time, Size: d.Size, DamageBase: native.DamageBase, Damage: native.Damage, DamageTrail: native.DamageTrail, Motion: native.Motion, Surface: native.Surface}, nil
 }
 func (s Snapshot) PixelFrame() PixelFrame {
-	return PixelFrame{Buffer: s.Pixels, Sequence: s.Sequence, Generation: s.Generation, Time: s.Time, DamageBase: s.DamageBase, Damage: s.Damage, DamageTrail: s.DamageTrail}
+	return PixelFrame{Buffer: s.Pixels, Sequence: s.Sequence, Generation: s.Generation, InputGeneration: s.InputGeneration, Time: s.Time, DamageBase: s.DamageBase, Damage: s.Damage, DamageTrail: s.DamageTrail, Motion: s.Motion}
 }
 
 // BorrowSurfaceFrame is an adapter for synchronous encoders. It does not
 // transfer ownership: don't Close the returned frame or retain it beyond
 // the Snapshot. For asynchronous work, Retain the Snapshot first.
 func (s Snapshot) BorrowSurfaceFrame() SurfaceFrame {
-	return SurfaceFrame{Surface: s.Surface, Sequence: s.Sequence, Time: s.Time, DamageBase: s.DamageBase, Damage: s.Damage, DamageTrail: s.DamageTrail}
+	return SurfaceFrame{Surface: s.Surface, Sequence: s.Sequence, Time: s.Time, DamageBase: s.DamageBase, Damage: s.Damage, DamageTrail: s.DamageTrail, Motion: s.Motion}
 }
 
 // TakeSurfaceFrame transfers the owned native lease into the legacy type.

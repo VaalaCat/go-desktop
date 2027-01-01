@@ -30,3 +30,22 @@ func TestDemandActiveGeometry(t *testing.T) {
 		}
 	}
 }
+
+func TestDemandActiveHorizontalWheel(t *testing.T) {
+	c := &Client{}
+	b := demandBitmap(640, 480)
+	// Insert a bounded TS_INPUT_CAPABILITYSET before session-ID.
+	payload := make([]byte, 88)
+	binary.LittleEndian.PutUint16(payload, 13)
+	binary.LittleEndian.PutUint16(payload[2:], 88)
+	binary.LittleEndian.PutUint16(payload[4:], 0x0100)
+	b = append(append(append([]byte{}, b[:len(b)-4]...), payload...), b[len(b)-4:]...)
+	binary.LittleEndian.PutUint16(b[6:], 32+88)
+	binary.LittleEndian.PutUint16(b[8:], 2)
+	if err := c.applyDemandActiveCapabilities(b); err != nil || !c.HorizontalWheel() {
+		t.Fatal(err)
+	}
+	if err := c.applyDemandActiveCapabilities(demandBitmap(640, 480)); err != nil || c.HorizontalWheel() {
+		t.Fatal(err)
+	}
+}

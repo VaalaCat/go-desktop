@@ -51,6 +51,8 @@ const (
 	Key EventKind = iota + 1
 	Pointer
 	Clipboard
+	// Values 4–7 are reserved for host-only physical key/text/digitizer events.
+	Scroll EventKind = 8
 )
 
 type Event struct {
@@ -61,8 +63,12 @@ type Event struct {
 	Buttons  uint8
 	// FrameSize is the displayed frame used for pointer coordinates. Zero
 	// selects the current output size. Fixed and raw views ignore it.
-	FrameSize image.Point `json:",omitzero"`
-	Text      string
+	FrameSize        image.Point `json:",omitzero"`
+	Text             string
+	ScrollUnit       ScrollUnit `json:",omitzero"`
+	ScrollX, ScrollY int32      `json:",omitzero"`
+	// ScrollEnd ends a continuous pixel scroll sequence; zero deltas are permitted.
+	ScrollEnd bool `json:",omitzero"`
 }
 type InputSink interface {
 	Input(context.Context, Event) error

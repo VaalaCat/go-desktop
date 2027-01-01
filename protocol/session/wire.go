@@ -12,6 +12,7 @@ import (
 	"github.com/VaalaCat/go-desktop/frame"
 	"io"
 	"sync"
+	"time"
 )
 
 const (
@@ -82,17 +83,28 @@ const (
 	FeatureSparseRuns Features = 1 << 35
 	// FeaturePictureLane negotiates independently ordered picture responses.
 	FeaturePictureLane Features = 1 << 36
-	// FeaturePreviewLane permits optional independently coded raster fragments.
-	FeaturePreviewLane Features = 1 << 37
+	// Released Web clients require bit 37 to keep their reliable stream open.
+	// The server acknowledges the old framing but sends no legacy preview tiles.
+	featureLegacyPreview Features = 1 << 37
 	// FeatureExtendedPictureCredit permits a bounded larger credit window for reliable pictures.
 	FeatureExtendedPictureCredit Features = 1 << 38
 	FeatureOutputSize            Features = 1 << 39
 	FeaturePictureLatency        Features = 1 << 40
 	FeatureColorDepth            Features = 1 << 41
+	FeatureVisualFeedback        Features = 1 << 42
+	// FeatureRepairChunks permits a supersedable exact repair transaction.
+	FeatureRepairChunks   Features = 1 << 43
+	FeatureScrollPixels   Features = 1 << 44
+	FeatureScrollWheel120 Features = 1 << 45
+	// FeaturePreviewLane permits independently coded, typed adaptive-grid previews.
+	FeaturePreviewLane Features = 1 << 46
+	FeatureVisualPause Features = 1 << 47
 	// Independently negotiated native digitizer capabilities.
 	FeatureTouch Features = 1 << 48
 	FeaturePen   Features = 1 << 49
-	allFeatures           = FeatureFrames | FeatureInput | FeaturePhysicalKeys | FeatureTypeText | FeatureClipboard | FeatureCursor | FeatureDisplays | FeatureDisplayManagement | FeatureNativeVideo | FeatureFrameGradient | FeatureFrameCopy | FeatureFrameFill | FeatureHybridVisual | FeatureRegionVisual | FeatureFrameSparse | FeatureFramePalette | FeatureRetainedExact | FeatureRankPalette | FeatureFrameAnchor | FeatureTextAtlas | FeatureResidualANS | codecFeatures | FeatureFileClipboard | FeatureSemantic | FeatureSemanticActions | FeatureVirtualOutputs | FeatureVirtualOutputManagement | FeatureVisualRaster | FeatureResize | FeatureTemporalANS | FeatureTouch | FeaturePen | FeatureAnchorSpans | FeatureSparseRuns | FeaturePictureLane | FeaturePreviewLane | FeatureExtendedPictureCredit | FeatureOutputSize | FeaturePictureLatency | FeatureColorDepth
+	// FeatureRasterAfterVideo permits raster updates over a displayed full video frame.
+	FeatureRasterAfterVideo Features = 1 << 50
+	allFeatures                      = FeatureFrames | FeatureInput | FeaturePhysicalKeys | FeatureTypeText | FeatureClipboard | FeatureCursor | FeatureDisplays | FeatureDisplayManagement | FeatureNativeVideo | FeatureFrameGradient | FeatureFrameCopy | FeatureFrameFill | FeatureHybridVisual | FeatureRegionVisual | FeatureFrameSparse | FeatureFramePalette | FeatureRetainedExact | FeatureRankPalette | FeatureFrameAnchor | FeatureTextAtlas | FeatureResidualANS | codecFeatures | FeatureFileClipboard | FeatureSemantic | FeatureSemanticActions | FeatureVirtualOutputs | FeatureVirtualOutputManagement | FeatureVisualRaster | FeatureResize | FeatureTemporalANS | FeatureTouch | FeaturePen | FeatureAnchorSpans | FeatureSparseRuns | FeaturePictureLane | FeaturePreviewLane | FeatureExtendedPictureCredit | FeatureOutputSize | FeaturePictureLatency | FeatureColorDepth | FeatureVisualFeedback | FeatureRepairChunks | FeatureScrollPixels | FeatureScrollWheel120 | FeatureVisualPause | FeatureRasterAfterVideo | featureLegacyPreview
 )
 
 func (f Features) Has(k Features) bool { return f&k == k }
@@ -104,6 +116,11 @@ var (
 	ErrProtocol    = errors.New("session: invalid wire message")
 )
 
+// protocolError identifies a fatal protocol check without including payload bytes.
+func protocolError(check string, details ...any) error {
+	return fmt.Errorf("%w: %s", ErrProtocol, fmt.Sprintf(check, details...))
+}
+
 type kind uint8
 
 const (
@@ -114,6 +131,7 @@ const (
 	cursorChanged      kind = 5
 	bindPicture        kind = 6
 	ackVisual          kind = 7
+	visualFeedback     kind = 8
 	getFrame           kind = 16
 	getVideo           kind = 17
 	input              kind = 18
@@ -141,15 +159,17 @@ const (
 	setOutputSize      kind = 40
 	setPictureLatency  kind = 41
 	setColorDepth      kind = 42
+	setVisualPaused    kind = 43
 	getDigitizer       kind = 64
 	touch              kind = 65
 	pen                kind = 66
 )
 
 type message struct {
-	k    kind
-	id   uint32
-	body []byte
+	k                      kind
+	id                     uint32
+	body                   []byte
+	receivedAt, dequeuedAt time.Time // local client metadata, not serialized
 }
 type stream struct {
 	io.ReadWriteCloser
@@ -199,8 +219,12 @@ func (s *stream) read(server bool) (message, error) {
 	if _, e := io.ReadFull(s, h[:]); e != nil {
 		return message{}, e
 	}
+	side := "viewer"
+	if server {
+		side = "host"
+	}
 	if h[1] != 0 || h[2] != 0 || h[3] != 0 {
-		return message{}, ErrProtocol
+		return message{}, protocolError("%s.wire_header kind=%d", side, h[0])
 	}
 	k := kind(h[0])
 	id := binary.BigEndian.Uint32(h[4:])
@@ -217,11 +241,11 @@ func (s *stream) read(server bool) (message, error) {
 		limit = min(limit, MaxControlBytes)
 	}
 	if n > limit {
-		return message{}, fmt.Errorf("%w: message type %d length %d", ErrProtocol, k, n)
+		return message{}, protocolError("%s.wire_length kind=%d id=%d length=%d limit=%d", side, k, id, n, limit)
 	}
 	b := make([]byte, int(n))
 	_, e := io.ReadFull(s, b)
-	return message{k, id, b}, e
+	return message{k: k, id: id, body: b}, e
 }
 
 type negotiation struct {

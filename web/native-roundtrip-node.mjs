@@ -23,7 +23,19 @@ await new Promise(resolve=>a.onChange(handshakeTimeout,()=>{
 }));
 assert.equal(typeof a.status(handshakeTimeout).error.code, 'string');
 a.close(handshakeTimeout);
-const server=a.createNativeServer(83,100000,79,52,true,7),client=a.createNativeClient(101,100000,true,7);assert(server&&client);
+const badPeer=a.createNativeClient(101,100000,true,0);
+assert(badPeer);
+try {
+ const failed=new Promise(resolve=>a.onChange(badPeer,()=>{
+  if(a.status(badPeer).status===4)resolve();
+ }));
+ const header=Uint8Array.of(1,1,0,0,0,0,0,0,0,0,0,0);
+ assert.equal(a.feed(badPeer,header),header.length);
+ await failed;
+ assert.equal(a.status(badPeer).error.message,'session: invalid wire message: viewer.wire_header kind=1');
+}finally{a.close(badPeer);}
+
+const server=a.createNativeServer(83,100000,79,52,true,7|192),client=a.createNativeClient(101,100000,true,7);assert(server&&client);
 const frame=new Uint8Array(79*52*4);for(let i=0;i<frame.length;i+=4){frame[i]=i%127;frame[i+1]=i%73;frame[i+2]=i%53;frame[i+3]=255;}
 assert.equal(a.publishFrame(server,frame,79,52),0);
 function link(from,to){let pending=new Uint8Array();const out=new Uint8Array(37);return ()=>{if(!pending.length){const n=a.drain(from,out);assert(n>=0);pending=out.slice(0,n);}if(pending.length){const n=a.feed(to,pending);assert(n>=0);pending=pending.subarray(n);}};}
@@ -46,6 +58,11 @@ draw(visual,out);assert.deepEqual(out,frame);
 assert.equal(Math.floor(a.desktopCapabilities(client)/2**32)%2,0);
 assert.equal(a.sendKey(client,97,true),0);let ev;await until(()=>!!(ev=a.nextInput(server)));assert.equal(ev.keysym,97);assert.equal(ev.down,true);assert.equal(a.sendClipboard(client,'go-desktop 中文'),0);await until(()=>!!(ev=a.nextInput(server)));assert.equal(ev.text,'go-desktop 中文');
 assert.equal(a.sendPhysicalKey(client,4,true),0);await until(()=>!!(ev=a.nextInput(server)));assert.equal(ev.kind,4);assert.equal(ev.keysym,4);assert.equal(ev.down,true);
+assert.equal(Math.floor(a.desktopCapabilities(client)/2**44)%2,1);
+assert.equal(a.sendScroll(client,12,14,1,3,-7,79,52,false),0);
+await until(()=>!!(ev=a.nextInput(server)));assert.equal(ev.kind,8);assert.equal(ev.unit,1);assert.equal(ev.dx,3);assert.equal(ev.dy,-7);assert.equal(ev.frameWidth,79);assert.equal(ev.frameHeight,52);assert.equal(ev.end,false);
+assert.equal(a.sendScroll(client,12,14,1,0,0,79,52,true),0);
+await until(()=>!!(ev=a.nextInput(server)));assert.equal(ev.end,true);
 assert.equal(a.typeText(client,'中文😀'),0);await until(()=>!!(ev=a.nextInput(server)));assert.equal(ev.kind,5);assert.equal(ev.text,'中文😀');
 const png=new Uint8Array(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z9DwHwAGAAJ/IQJzOwAAAABJRU5ErkJggg==','base64'));
 assert.equal(a.sendClipboardContent(client,'text+PNG',png),0);await until(()=>!!(ev=a.nextInput(server)));assert.equal(ev.kind,3);assert.equal(ev.text,'text+PNG');assert.deepEqual(ev.png,png);

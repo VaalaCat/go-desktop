@@ -10,6 +10,7 @@ import (
 
 	"github.com/VaalaCat/go-desktop/desktop"
 	"github.com/VaalaCat/go-desktop/protocol/rfb/host"
+	sessionwire "github.com/VaalaCat/go-desktop/protocol/session"
 	native "github.com/VaalaCat/go-desktop/protocol/session/host"
 	"github.com/VaalaCat/go-desktop/transport/queue"
 )
@@ -18,7 +19,8 @@ import (
 // package itself has no RFB dependency.
 type nativeWASISession struct {
 	*native.Session
-	inputPNG []byte
+	inputPNG    []byte
+	inputScroll desktop.Event
 }
 
 func (s *nativeWASISession) State() (host.Status, queue.State, error) {
@@ -37,6 +39,7 @@ func (s *nativeWASISession) NextInput() (desktop.Event, bool) {
 	v, ok := s.Session.NextInput()
 	if ok {
 		s.inputPNG = v.PNG
+		s.inputScroll = v.Event
 	}
 	return v.Event, ok
 }
@@ -47,12 +50,12 @@ func registerNative(s *native.Session, e error) uint32 {
 	return register(&nativeWASISession{Session: s}, nil)
 }
 func nativeFlags(v uint32) native.Options {
-	return native.Options{Cursor: v&1 != 0, Clipboard: v&2 != 0, Input: v&4 != 0}
+	return native.Options{Cursor: v&1 != 0, Clipboard: v&2 != 0, Input: v&4 != 0, ScrollUnits: desktop.ScrollUnit((v >> 6) & 3)}
 }
 
 //go:wasmexport gd_native_client_create
 func nativeClientCreate(capacity, max, trusted, v uint32) uint32 {
-	if capacity > queue.MaxCapacity || max > 16*1024*1024 || trusted != 1 || v > 7 || len(sessions) >= 8 {
+	if capacity > queue.MaxCapacity || max > 16*1024*1024 || trusted != 1 || v&^uint32(0xc7) != 0 || len(sessions) >= 8 {
 		return 0
 	}
 	return registerNative(native.NewClient(int(capacity), int(max), true, nativeFlags(v)))
@@ -60,7 +63,7 @@ func nativeClientCreate(capacity, max, trusted, v uint32) uint32 {
 
 //go:wasmexport gd_native_server_create
 func nativeServerCreate(capacity, max, w, h, trusted, v uint32) uint32 {
-	if capacity > queue.MaxCapacity || max > 16*1024*1024 || w > 65535 || h > 65535 || trusted != 1 || v > 7 || len(sessions) >= 8 {
+	if capacity > queue.MaxCapacity || max > 16*1024*1024 || w > 65535 || h > 65535 || trusted != 1 || v&^uint32(0xc7) != 0 || len(sessions) >= 8 {
 		return 0
 	}
 	return registerNative(native.NewServer(int(capacity), int(max), int(w), int(h), true, nativeFlags(v)))
@@ -190,7 +193,7 @@ func nativeInputPNGCopy(id, p, n uint32) int32 {
 
 //go:wasmexport gd_native_video_client_create
 func nativeVideoClientCreate(capacity, max, trusted, v uint32) uint32 {
-	if capacity > queue.MaxCapacity || max > 16*1024*1024 || trusted != 1 || v > 7 || len(sessions) >= 8 {
+	if capacity > queue.MaxCapacity || max > 16*1024*1024 || trusted != 1 || v&^uint32(0xc7) != 0 || len(sessions) >= 8 {
 		return 0
 	}
 	return registerNative(native.NewVideoClient(int(capacity), int(max), true, nativeFlags(v)))
@@ -235,7 +238,7 @@ func nativeVideoCopy(id, p, n, meta uint32) int32 {
 
 //go:wasmexport gd_native_hybrid_client_create
 func nativeHybridClientCreate(capacity, max, trusted, v uint32) uint32 {
-	if capacity > queue.MaxCapacity || max > 16*1024*1024 || trusted != 1 || v > 7 || len(sessions) >= 8 {
+	if capacity > queue.MaxCapacity || max > 16*1024*1024 || trusted != 1 || v&^uint32(0xc7) != 0 || len(sessions) >= 8 {
 		return 0
 	}
 	return registerNative(native.NewHybridClient(int(capacity), int(max), true, nativeFlags(v)))
@@ -286,7 +289,7 @@ func nativeVisualCopy(id, p, n, meta uint32) int32 {
 
 //go:wasmexport gd_native_region_client_create
 func nativeRegionClientCreate(capacity, max, trusted, v uint32) uint32 {
-	if capacity > queue.MaxCapacity || max > 16*1024*1024 || trusted != 1 || v > 7 || len(sessions) >= 8 {
+	if capacity > queue.MaxCapacity || max > 16*1024*1024 || trusted != 1 || v&^uint32(0xc7) != 0 || len(sessions) >= 8 {
 		return 0
 	}
 	return registerNative(native.NewRegionClient(int(capacity), int(max), true, nativeFlags(v)))
@@ -328,4 +331,26 @@ func nativeVisualCopyV2(id, p, n, meta uint32) int32 {
 	}
 	runtime.Gosched()
 	return 1
+}
+
+//go:wasmexport gd_native_visual_delivery_id
+func nativeVisualDeliveryID(id uint32) uint32 {
+	s, ok := sessions[id].(*nativeWASISession)
+	if !ok {
+		return 0
+	}
+	return s.LastVisualDeliveryID()
+}
+
+//go:wasmexport gd_native_report_presentation
+func nativeReportPresentation(id, deliveryID, stage uint32) int32 {
+	s, ok := sessions[id].(*nativeWASISession)
+	if !ok || deliveryID == 0 || stage < uint32(sessionwire.VisualSubmitted) || stage > uint32(sessionwire.VisualPresented) {
+		return -1
+	}
+	if e := s.ReportPresentation(deliveryID, sessionwire.VisualStage(stage)); e != nil {
+		return -2
+	}
+	runtime.Gosched()
+	return 0
 }

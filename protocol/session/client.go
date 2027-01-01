@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/VaalaCat/go-desktop/desktop"
 	"github.com/VaalaCat/go-desktop/frame"
@@ -71,6 +72,8 @@ type pendingCall struct {
 
 type Client struct {
 	pictureSW               *stream
+	feedback                *clientFeedback
+	visualDelivery          message // held under visualMu; only identity/time stored
 	preview                 *previewReceiver
 	previewReplyID          atomic.Uint64
 	previewACKReady         chan struct{}
@@ -102,8 +105,10 @@ type Client struct {
 	videoSeq                uint64
 	visualMode              VisualMode
 	visualSeq               uint64
+	visualSize              image.Point
 	videoClock, visualClock videoClock
 	visualRegion            image.Rectangle
+	repair                  repairReceiver
 	clipboardUpdates        chan uint64
 	cursorUpdates           chan struct{}
 }
@@ -128,7 +133,7 @@ func ConnectLanes(parent context.Context, lanes Lanes, cfg ClientConfig) (*Clien
 		owned.close()
 		return nil, e
 	}
-	n := normalized(cfg.Requested&^(FeaturePictureLane|FeaturePreviewLane|FeatureExtendedPictureCredit), cfg.MaxPixels, cfg.MaxPayload)
+	n := normalized(cfg.Requested&^(FeaturePictureLane|FeaturePreviewLane|featureLegacyPreview|FeatureExtendedPictureCredit), cfg.MaxPixels, cfg.MaxPayload)
 	if n.features.Has(FeatureVirtualOutputManagement) {
 		n.features |= FeatureVirtualOutputs
 	}
@@ -149,8 +154,15 @@ func ConnectLanes(parent context.Context, lanes Lanes, cfg ClientConfig) (*Clien
 			n.features |= FeatureExtendedPictureCredit
 		}
 	}
-	if !n.features.Has(FeatureHybridVisual) {
-		n.features &^= FeatureVisualRaster | FeaturePictureLatency
+	if n.features.Has(FeatureInput) {
+		n.features |= FeatureScrollPixels | FeatureScrollWheel120
+	} else {
+		n.features &^= FeatureScrollPixels | FeatureScrollWheel120
+	}
+	if n.features.Has(FeatureHybridVisual) {
+		n.features |= FeatureVisualFeedback | FeatureRepairChunks
+	} else {
+		n.features &^= FeatureVisualRaster | FeaturePictureLatency | FeatureVisualFeedback | FeatureRepairChunks
 	}
 	if !n.features.Has(FeatureVisualRaster) {
 		n.features &^= FeaturePictureLatency
@@ -158,6 +170,9 @@ func ConnectLanes(parent context.Context, lanes Lanes, cfg ClientConfig) (*Clien
 	n.features &^= codecFeatures
 	if n.features&(FeatureHybridVisual|FeatureNativeVideo) != 0 {
 		n.features |= codecOffer(cfg.VideoCodecs)
+	}
+	if !n.features.Has(FeatureVisualRaster) || n.features&codecFeatures == 0 {
+		n.features &^= FeatureRasterAfterVideo
 	}
 	if (n.features.Has(FeatureFrames) || n.features.Has(FeatureHybridVisual)) && !cfg.DisableFrameGradient {
 		n.features |= FeatureFrameGradient
@@ -268,6 +283,9 @@ func ConnectLanes(parent context.Context, lanes Lanes, cfg ClientConfig) (*Clien
 	if other.features.Has(FeaturePictureLatency) && !other.features.Has(FeatureVisualRaster) {
 		return nil, ErrProtocol
 	}
+	if other.features.Has(FeatureRasterAfterVideo) && (!other.features.Has(FeatureVisualRaster) || negotiatedCodec(other.features) == "") {
+		return nil, ErrProtocol
+	}
 	if other.features.Has(FeatureVirtualOutputManagement) && !other.features.Has(FeatureVirtualOutputs) {
 		return nil, ErrProtocol
 	}
@@ -275,6 +293,12 @@ func ConnectLanes(parent context.Context, lanes Lanes, cfg ClientConfig) (*Clien
 		return nil, ErrProtocol
 	}
 	if other.features.Has(FeatureSparseRuns) && !other.features.Has(FeatureFrameSparse) || other.features.Has(FeatureFrameAnchor) && !(other.features.Has(FeatureFrames) || other.features.Has(FeatureHybridVisual) && other.features.Has(FeatureRetainedExact)) || other.features.Has(FeatureAnchorSpans) && !other.features.Has(FeatureFrameAnchor) || other.features&(FeatureRegionVisual|FeatureRetainedExact) != 0 && !other.features.Has(FeatureHybridVisual) || (other.features.Has(FeatureHybridVisual) && other.features&(FeatureFrames|FeatureNativeVideo) != 0) || other.features&^n.features != 0 || other.pixels > n.pixels || other.limit > n.limit || other.features == 0 {
+		return nil, ErrProtocol
+	}
+	if other.features&(FeatureScrollPixels|FeatureScrollWheel120) != 0 && !other.features.Has(FeatureInput) {
+		return nil, ErrProtocol
+	}
+	if other.features&(FeatureVisualFeedback|FeatureRepairChunks) != 0 && !other.features.Has(FeatureHybridVisual) {
 		return nil, ErrProtocol
 	}
 	if other.features.Has(FeaturePictureLane) && other.features&(FeatureFrames|FeatureHybridVisual|FeatureNativeVideo) == 0 {
@@ -322,7 +346,12 @@ func ConnectLanes(parent context.Context, lanes Lanes, cfg ClientConfig) (*Clien
 	}
 	if c.preview != nil {
 		c.previewACKReady = make(chan struct{}, 1)
-		go c.sendVisualACKs()
+	}
+	if other.features.Has(FeatureVisualFeedback) {
+		c.feedback = newClientFeedback()
+	}
+	if c.preview != nil || c.feedback != nil {
+		go c.visualSignalsLoop()
 	}
 	ok = true
 	go c.readLoop(c.sw, false)
@@ -339,13 +368,13 @@ func (c *Client) Features() Features { return c.n.features }
 // PictureWindow returns the negotiated local reliable visual credit limit.
 func (c *Client) PictureWindow() int { return len(c.pictureReplies) }
 
-// PictureCredit is the active refill limit. The host can tune it from
-// transport RTT/loss/backlog measurements without replacing the connection.
-func (c *Client) PictureCredit() int { return int(c.pictureCredit.Load()) }
+// PictureCredit is the effective refill limit. In a hybrid session the SDK
+// can temporarily trim a stale receive queue below the host-configured ceiling.
+func (c *Client) PictureCredit() int { return c.feedback.limit(int(c.pictureCredit.Load())) }
 
-// SetPictureCredit never discards an already-issued predictive or exact
-// reply. Reducing drains outstanding credits in order; increasing is bounded
-// by the negotiated payload/window cap.
+// SetPictureCredit changes the host ceiling; automatic receiver feedback can
+// temporarily reduce the effective credit. Already-issued predictive or exact
+// replies are always drained in order.
 func (c *Client) SetPictureCredit(n int) error {
 	if n < 1 || n > c.PictureWindow() {
 		return fmt.Errorf("session: picture credit out of negotiated range")
@@ -384,7 +413,7 @@ func (c *Client) readLoop(sw *stream, picture bool) {
 			continue
 		}
 		if (m.k != answer && m.k != failure) || m.id == 0 {
-			c.finish(ErrProtocol)
+			c.finish(protocolError("viewer.reply_kind kind=%d id=%d", m.k, m.id))
 			return
 		}
 		c.mu.Lock()
@@ -394,16 +423,24 @@ func (c *Client) readLoop(sw *stream, picture bool) {
 		}
 		c.mu.Unlock()
 		if !ok || pending.picture != picture {
-			c.finish(ErrProtocol)
+			c.finish(protocolError("viewer.reply_pending id=%d kind=%d", m.id, m.k))
 			return
 		}
 		if pending.reply != nil {
+			if pending.visual && m.k == answer {
+				m.receivedAt = time.Now()
+			}
 			if c.preview != nil && pending.visual && m.k == answer {
-				if len(m.body) <= previewReliableHeader || binary.BigEndian.Uint64(m.body) != c.previewReplyID.Load()+1 {
-					c.finish(ErrProtocol)
+				if len(m.body) <= previewReliableHeader {
+					c.finish(protocolError("viewer.preview_reply_length id=%d length=%d", m.id, len(m.body)))
 					return
 				}
-				c.previewReplyID.Store(binary.BigEndian.Uint64(m.body))
+				received, expected := binary.BigEndian.Uint64(m.body), c.previewReplyID.Load()+1
+				if received != expected {
+					c.finish(protocolError("viewer.preview_reply_id expected=%d received=%d", expected, received))
+					return
+				}
+				c.previewReplyID.Store(received)
 				select {
 				case c.previewACKReady <- struct{}{}:
 				default:
@@ -412,7 +449,7 @@ func (c *Client) readLoop(sw *stream, picture bool) {
 			pending.reply <- m
 		} else if m.k == failure {
 			err := c.parseFailure(m.body)
-			if err == ErrProtocol {
+			if errors.Is(err, ErrProtocol) {
 				return
 			}
 			if c.inputErrorHandler != nil {
@@ -426,22 +463,37 @@ func (c *Client) readLoop(sw *stream, picture bool) {
 				}
 			}
 		} else if len(m.body) != 0 {
-			c.finish(ErrProtocol)
+			c.finish(protocolError("viewer.input_reply_length id=%d length=%d", m.id, len(m.body)))
 			return
 		}
 		<-c.pendingSlots
 	}
 }
 
-// ACK replies without blocking the read loop on a Control write. The wake
-// can coalesce; the reliable stream still carries every reply ID in order.
-func (c *Client) sendVisualACKs() {
+// The visual signal loop owns asynchronous acknowledgements and feedback.
+// Sharing one writer avoids competing feedback producers and prioritizes
+// receipt ACKs that release reliable/preview progress.
+func (c *Client) visualSignalsLoop() {
+	var feedbackWake <-chan struct{}
+	if c.feedback != nil {
+		feedbackWake = c.feedback.wake
+	}
+	var sent [3]uint32
 	for {
 		select {
 		case <-c.done:
 			return
 		case <-c.previewACKReady:
+		case <-feedbackWake:
+		}
+		if c.preview != nil {
 			if err := c.flushVisualACKs(); err != nil {
+				c.finish(err)
+				return
+			}
+		}
+		if c.feedback != nil {
+			if err := c.flushFeedback(&sent); err != nil {
 				c.finish(err)
 				return
 			}
@@ -507,8 +559,9 @@ func (c *Client) beginCall(ctx context.Context, f Features, k kind, payload []by
 	if c.id == 0 {
 		c.mu.Unlock()
 		<-c.pendingSlots
-		c.finish(ErrProtocol)
-		return ErrProtocol
+		err := protocolError("viewer.request_id_overflow")
+		c.finish(err)
+		return err
 	}
 	id := c.id
 	c.pending[id] = pendingCall{reply: reply, picture: c.pictureSW != nil && isPictureRequest(k), visual: k == getVisual}
@@ -532,8 +585,9 @@ func (c *Client) beginCall(ctx context.Context, f Features, k kind, payload []by
 func (c *Client) parseFailure(body []byte) error {
 	var err remoteFailure
 	if json.Unmarshal(body, &err) != nil {
-		c.finish(ErrProtocol)
-		return ErrProtocol
+		err := protocolError("viewer.failure_body length=%d", len(body))
+		c.finish(err)
+		return err
 	}
 	return &err
 }
@@ -592,6 +646,7 @@ func (c *Client) consumePicture(m message) ([]byte, error) {
 	if m.k == failure {
 		return nil, c.parseFailure(m.body)
 	}
+	c.visualDelivery = message{id: m.id, receivedAt: m.receivedAt, dequeuedAt: time.Now()}
 	c.observePictureSize(len(m.body))
 	return m.body, nil
 }
@@ -722,7 +777,14 @@ func parseVideoPacket(p []byte, maxPixels int, prior uint64) (VideoPacket, error
 
 // Input writes a key or pointer event. Remote refusals arrive on InputErrors.
 func (c *Client) Input(ctx context.Context, e desktop.Event) error {
-	if e.Kind != desktop.Key && e.Kind != desktop.Pointer {
+	if e.Kind == desktop.Scroll {
+		if err := e.ValidateScroll(); err != nil {
+			return err
+		}
+		if !c.ScrollCapabilities().Has(e.ScrollUnit) {
+			return ErrUnsupported
+		}
+	} else if e.Kind != desktop.Key && e.Kind != desktop.Pointer {
 		return ErrProtocol
 	}
 	payload, err := jsonBody(e)
@@ -835,6 +897,25 @@ func (c *Client) SetColorDepth(ctx context.Context, depth frame.ColorDepth) erro
 	return err
 }
 
+// SetVisualPaused stops or resumes hybrid visuals without closing the connection.
+// On resume, wait for a reliable VisualUpdate whose ResumeID matches the reply
+// before accepting input for the displayed picture. Continue consuming visuals
+// in order, including pictures that were already in flight when paused.
+func (c *Client) SetVisualPaused(ctx context.Context, paused bool) (uint32, error) {
+	var state byte
+	if paused {
+		state = 1
+	}
+	response, err := c.call(ctx, FeatureVisualPause, setVisualPaused, []byte{state})
+	if err != nil {
+		return 0, err
+	}
+	if len(response) != 4 {
+		return 0, ErrProtocol
+	}
+	return binary.BigEndian.Uint32(response), nil
+}
+
 // SetPictureLatency changes the peer's picture latency objective. Zero
 // disables it, and nonzero targets must be between 25 ms and 2 s.
 func (c *Client) SetPictureLatency(ctx context.Context, target time.Duration) error {
@@ -862,4 +943,8 @@ func (c *Client) SetDisplayMode(ctx context.Context, displayID, modeID string) e
 }
 func (c *Client) SwitchDisplay(ctx context.Context, displayID string) error {
 	return c.jsonCall(ctx, FeatureDisplayManagement, switchDisplay, displayID, nil)
+}
+
+func (c *Client) ScrollCapabilities() desktop.ScrollUnit {
+	return scrollUnits(c.Features())
 }

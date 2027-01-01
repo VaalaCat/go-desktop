@@ -52,8 +52,8 @@ type PreviewInfo struct {
 
 // CopyPreview copies the pending overlay without consuming a reliable visual.
 // Probe with nil, then copy into a nonnil destination before CopyVisual or
-// CopyRaster. Each record is a RasterTileHeader followed by JPEG bytes; codec
-// zero and empty bytes mean clear that rectangle. Decode JPEG off-thread only
+// CopyRaster. Each record is a RasterTileHeader followed by JPEG or PNG bytes; codec
+// zero and empty bytes mean clear that rectangle. Decode raster off-thread only
 // if later clears and replacements can invalidate the outstanding decode.
 func (s *Session) CopyPreview(dst []byte) (PreviewInfo, error) {
 	s.mu.Lock()

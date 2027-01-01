@@ -3,7 +3,7 @@ module github.com/VaalaCat/go-desktop/codec/video/hwcodec
 go 1.27.1
 
 require (
-	github.com/ebitengine/purego v0.11.3 // indirect
+	github.com/ebitengine/purego v0.11.3
 	github.com/go-macos/objc v0.13.0 // indirect
 	golang.org/x/sys v0.48.0 // indirect
 )

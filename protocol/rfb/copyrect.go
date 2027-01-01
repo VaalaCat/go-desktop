@@ -5,6 +5,7 @@ import (
 	"image"
 	"sort"
 
+	"github.com/VaalaCat/go-desktop/codec/lossless"
 	"github.com/VaalaCat/go-desktop/frame"
 )
 
@@ -302,6 +303,27 @@ func (b *baseline) expandMove(src frame.PixelReader, cover, extent image.Rectang
 		}
 	}
 	return cover
+}
+
+// The peer's full exact baseline can reuse source-nominated motion without
+// scanning candidate offsets. In-place CopyRect must preserve all reads.
+func (b *baseline) planSourceMotion(src frame.PixelReader, request image.Rectangle, hints []image.Rectangle, limit int, vectors []image.Point) ([]copyOp, []image.Rectangle, bool) {
+	if !b.allValid || request != src.Bounds() || len(vectors) == 0 {
+		return nil, nil, false
+	}
+	d := lossless.PlanSourceMotion(b.pixels, src, hints, limit, vectors)
+	if !d.Prepared || len(d.Copies) == 0 {
+		return nil, nil, false
+	}
+	ordered := frame.OrderInPlaceCopies(d.Copies)
+	if len(ordered) != len(d.Copies) {
+		return nil, nil, false
+	}
+	copies := make([]copyOp, 0, len(ordered))
+	for _, r := range ordered {
+		copies = append(copies, copyOp{rect: r.Destination, offset: r.Source.Sub(r.Destination.Min)})
+	}
+	return copies, d.Repairs, true
 }
 
 // Try one large native-damage region as a move before the whole region goes

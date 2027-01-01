@@ -20,11 +20,12 @@ errors when a requested native feature is unavailable. Explicit options include:
 | `WithFPS(fps)` | Set the FPS ceiling for backends that accept it (greater than 0, at most 120) |
 | `WithInput()` | Permit supported native input |
 | `WithClipboard()` | Permit supported clipboard access |
-| `WithSeparateCursor()` | Request independent cursor metadata |
+| `WithSeparateCursor()` | Request independent cursor metadata; Windows prefers DXGI damage/cursor capture with cursor-free GDI fallback |
 | `WithResize()` | Permit supported native display mode changes |
 | `WithOptionalCapabilities()` | Open without unavailable clipboard, separate cursor, or resize capabilities; requested input remains required |
 | `WithX11TemporaryTextKeymap()` | Allow temporary unused-keycode leases for unmapped text; requires `WithInput()` and the built-in X11 backend |
 | `WithNativeSurfaces()` | Request strict native GPU capture; no implicit CPU fallback |
+| `WithCPUCapture()` | Disable automatic native surface preference; retain native CPU damage and cursor capture |
 | `WithRenderNode(path)` | Select the DRM render node and request native GPU capture on Wayland Direct |
 | `WithVirtualDisplay(w, h)` | Request an actual virtual display with explicit dimensions where supported |
 | `WithManagedVirtualDisplay()` | Request a compositor-sized virtual display through a supporting provider, such as Portal |

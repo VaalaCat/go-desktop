@@ -605,7 +605,7 @@ func bench(ctx context.Context, args []string) error {
 			if err != nil {
 				return err
 			}
-			v.rdp, e = client.Connect(ctx, stream, client.ClientConfig{Username: "fixture", Password: "test-only", CertificateFingerprint: string(pin), Width: f.w, Height: f.h, EnableGFX: *only == "rdp-gfx"})
+			v.rdp, e = client.Connect(ctx, stream, client.ClientConfig{Username: "fixture", Password: "test-only", CertificateFingerprint: string(pin), Width: f.w, Height: f.h, DisableGFX: *only != "rdp-gfx"})
 		}
 		if e != nil {
 			stream.Close()

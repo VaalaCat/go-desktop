@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"image"
 	"sync"
 	"time"
 
@@ -23,6 +24,7 @@ type controller struct {
 	heldSymbols  map[uint32]uint32
 	physicalHeld map[desktop.KeyUsage]uint32
 	buttons      uint8
+	scrollAxes   uint8
 	closed       bool
 	start        time.Time
 }
@@ -184,6 +186,8 @@ func (c *controller) input(ctx context.Context, e desktop.Event) error {
 			c.heldSymbols[e.Keysym] = m.code
 		}
 		return err
+	case desktop.Scroll:
+		return c.scroll(e)
 	case desktop.Pointer:
 		if e.Buttons&0x80 != 0 {
 			return desktop.ErrUnsupportedInput
@@ -254,6 +258,11 @@ func (c *controller) reset(ctx context.Context, closing bool) error {
 		c.closed = true
 	}
 	var all []error
+	if c.scrollAxes != 0 {
+		if err := c.finishScroll(c.time()); err != nil {
+			all = append(all, err)
+		}
+	}
 	for code := range c.keys {
 		if e := ctx.Err(); e != nil {
 			all = append(all, e)
@@ -292,4 +301,57 @@ func (c *controller) reset(ctx context.Context, closing bool) error {
 	}
 	c.buttons &= 7
 	return errors.Join(all...)
+}
+
+func (c *controller) finishScroll(timestamp uint32) error {
+	for axis := uint32(0); axis < 2; axis++ {
+		if c.scrollAxes&(1<<axis) != 0 {
+			if err := c.send(c.ptrID, 6, words(timestamp, axis)); err != nil {
+				return err
+			}
+		}
+	}
+	if err := c.send(c.ptrID, 4, nil); err != nil {
+		return err
+	}
+	c.scrollAxes = 0
+	return nil
+}
+func (c *controller) scroll(e desktop.Event) error {
+	if err := e.ValidateScroll(); err != nil {
+		return err
+	}
+	if e.ScrollUnit != desktop.ScrollPixels {
+		return desktop.ErrUnsupportedInput
+	}
+	c.d.sizeMu.RLock()
+	size := c.d.size
+	c.d.sizeMu.RUnlock()
+	if !e.Position.In(image.Rectangle{Max: size}) {
+		return desktop.ErrUnsupportedInput
+	}
+	timestamp := c.time()
+	if e.ScrollX != 0 || e.ScrollY != 0 {
+		if err := c.send(c.ptrID, 1, words(timestamp, uint32(e.Position.X), uint32(e.Position.Y), uint32(size.X), uint32(size.Y))); err != nil {
+			return err
+		}
+		if err := c.send(c.ptrID, 5, words(1)); err != nil {
+			return err
+		} // finger source
+		for axis, delta := range []int32{e.ScrollY, e.ScrollX} {
+			if delta != 0 {
+				c.scrollAxes |= 1 << axis
+				if err := c.send(c.ptrID, 3, words(timestamp, uint32(axis), uint32(delta*256))); err != nil {
+					return err
+				}
+			}
+		}
+		if err := c.send(c.ptrID, 4, nil); err != nil {
+			return err
+		}
+	}
+	if e.ScrollEnd && c.scrollAxes != 0 {
+		return c.finishScroll(timestamp)
+	}
+	return nil
 }

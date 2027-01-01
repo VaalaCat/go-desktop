@@ -24,6 +24,6 @@ func nativeProvider(ctx context.Context, o options) (desktop.Provider, error) {
 		return nil, fmt.Errorf("go-desktop: DRM render nodes are Linux-only")
 	}
 	return openOptionalProvider(ctx, o, func(o options) desktop.Provider {
-		return windows.NewProvider(windows.Options{FPS: o.fps, AllowInput: o.input, AllowClipboard: o.clipboard, AllowResize: o.resize, AllowVirtualOutputManagement: o.manageVirtual, IndependentCursor: o.cursor, NativeSurfaces: o.native})
+		return windows.NewProvider(windows.Options{FPS: o.fps, AllowInput: o.input, AllowClipboard: o.clipboard, AllowResize: o.resize, AllowVirtualOutputManagement: o.manageVirtual, IndependentCursor: o.cursor, NativeSurfaces: o.native, PreferNativeSurfaces: (o.cursor || o.optionalCapabilities) && !o.cpuCapture})
 	})
 }

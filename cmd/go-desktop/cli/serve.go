@@ -14,9 +14,12 @@ import (
 	"time"
 
 	godesktop "github.com/VaalaCat/go-desktop"
+	"github.com/VaalaCat/go-desktop/codec/h264"
+	"github.com/VaalaCat/go-desktop/codec/h264/hwcodec"
 	"github.com/VaalaCat/go-desktop/desktop"
 	corecli "github.com/VaalaCat/go-desktop/internal/cli"
 	rdpcli "github.com/VaalaCat/go-desktop/protocol/rdp/cli"
+	rdpserver "github.com/VaalaCat/go-desktop/protocol/rdp/server"
 	"github.com/VaalaCat/go-desktop/protocol/rfb"
 	"github.com/spf13/cobra"
 )
@@ -32,6 +35,7 @@ type serveOptions struct {
 	protocol, http, vncListen, rdpListen                   string
 	password, vncPassword, rdpPassword, username           string
 	tlsCert, tlsKey, webDir, backend, display, rdpSecurity string
+	rdpVideo                                               string
 	synthetic, viewOnly, explicitVNCPassword               bool
 	width, height                                          int
 	fps                                                    float64
@@ -75,6 +79,7 @@ func newServeCommand() *cobra.Command {
 	flags.IntVar(&opt.height, "height", 720, "synthetic desktop height")
 	flags.Float64Var(&opt.fps, "fps", 30, "capture frames per second")
 	flags.StringVar(&opt.rdpSecurity, "rdp-security", "auto", "RDP security: auto, tls, or nla")
+	flags.StringVar(&opt.rdpVideo, "rdp-video", "auto", "RDP photo/video encoding: auto (verified hardware AVC420), avc444 (verified hardware dual-view), off (progressive/planar)")
 	return cmd
 }
 
@@ -190,6 +195,31 @@ func serveDesktop(parent context.Context, opt serveOptions, stdout io.Writer) er
 		}
 	}
 	var sess *godesktop.Session
+	var rdpPlanar h264.YCbCrEncoderFactory
+	rdpGraphics := "adaptive progressive / planar"
+	switch opt.rdpVideo {
+	case "", "auto", "avc444", "off":
+	default:
+		return errors.New("--rdp-video must be auto, avc444, or off")
+	}
+	if rdpListener != nil && !opt.synthetic && opt.rdpVideo != "off" {
+		// Probe a private synthetic picture, not user desktop content. Hardware
+		// availability alone is insufficient for the RDP packed color convention.
+		var probeErr error
+		rdpPlanar, probeErr = hwcodec.VerifiedYCbCrEncoderFactory(ctx, hwcodec.Options{FPS: opt.fps, Bitrate: 4_000_000})
+		if probeErr != nil {
+			rdpGraphics += " (hardware range probe unavailable)"
+		} else {
+			rdpGraphics = "adaptive hardware AVC420 / planar"
+			if opt.rdpVideo == "avc444" {
+				rdpGraphics = "adaptive hardware AVC444 / AVC420 / planar"
+			}
+		}
+	}
+	var rdp444 h264.YCbCrEncoderFactory
+	if opt.rdpVideo == "avc444" {
+		rdp444 = rdpPlanar
+	}
 	var rdpServer *rdpcli.DesktopServer
 	if rdpListener != nil {
 		info.RDPPort = rdpListener.Addr().(*net.TCPAddr).Port
@@ -198,8 +228,11 @@ func serveDesktop(parent context.Context, opt serveOptions, stdout io.Writer) er
 		rdpServer, err = rdpcli.NewDesktopServer(rdpcli.DesktopServerOptions{
 			Certificate: certificate, Username: opt.username, Password: opt.rdpPassword, Security: opt.rdpSecurity,
 			AllowInput: !opt.viewOnly, AllowClipboard: !opt.viewOnly,
-			FrameInterval: frameInterval,
-			OpenDesktop:   func(context.Context) (desktop.Desktop, error) { return sess.Attach(!opt.viewOnly) },
+			FrameInterval:  frameInterval,
+			AVC420Encoder:  rdpserver.AVC420FromYCbCr(rdpPlanar),
+			AVC444Encoder:  rdp444,
+			PreferAVC444V2: rdp444 != nil,
+			OpenDesktop:    func(context.Context) (desktop.Desktop, error) { return sess.Attach(!opt.viewOnly) },
 		})
 		if err != nil {
 			return err
@@ -259,6 +292,7 @@ func serveDesktop(parent context.Context, opt serveOptions, stdout io.Writer) er
 	}
 	if rdpListener != nil {
 		fmt.Fprintln(&summary, "RDP certificate:", info.RDPFingerprint)
+		fmt.Fprintln(&summary, "RDP graphics:", rdpGraphics)
 	}
 	if nativeWeb && !serveVNC {
 		fmt.Fprintln(&summary, "VNC WebSocket disabled: set --vnc-password to enable VNC with a separate password")

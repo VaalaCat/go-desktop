@@ -54,7 +54,7 @@ type cursorTracker struct {
 }
 
 func openCursor(display string, root xproto.Window, eventBase byte, monitor *selectedMonitor) (*cursorTracker, error) {
-	c, err := xgb.NewConnDisplay(display)
+	c, err := connectDisplay(context.Background(), display)
 	if err != nil {
 		return nil, err
 	}

@@ -28,13 +28,13 @@ type ClientConfig struct {
 	SPNEGO        bool
 	Width, Height int
 	Timeout       time.Duration
-	// EnableGFX advertises the native RDP graphics pipeline without requesting
-	// video codecs. Actual negotiated mode is observable with GFXActive.
-	// Legacy bitmap remains the default for compatibility.
-	EnableGFX bool
+	// DisableGFX explicitly requests legacy bitmap updates. Normally the
+	// graphics pipeline is offered, with legacy fallback if not negotiated.
+	// Actual negotiated mode is observable with GFXActive.
+	DisableGFX bool
 	// H264Decoder additionally enables GFX AVC420/444 capability negotiation.
 	// The decoder must return unmodified planar YCbCr 4:2:0 samples in order.
-	// Supplying a factory without EnableGFX is invalid. No decoder is loaded by default.
+	// Supplying a factory with DisableGFX is invalid. No decoder is loaded by default.
 	H264Decoder h264.YCbCrDecoderFactory
 	// EnableClipboard is explicit consent to exchange host-supplied clipboard data.
 	// No automatic local or remote clipboard reading is performed by this adapter.
@@ -102,9 +102,9 @@ func connect(ctx context.Context, conn net.Conn, cfg ClientConfig, remoteAlias s
 		conn.Close()
 		return nil, errors.New("rdp: invalid desktop request")
 	}
-	if cfg.H264Decoder != nil && !cfg.EnableGFX {
+	if cfg.H264Decoder != nil && cfg.DisableGFX {
 		conn.Close()
-		return nil, errors.New("rdp: H264 decoder requires EnableGFX")
+		return nil, errors.New("rdp: H264 decoder requires the graphics pipeline")
 	}
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 10 * time.Second
@@ -132,7 +132,7 @@ func connect(ctx context.Context, conn net.Conn, cfg ClientConfig, remoteAlias s
 		client.digitizer = &digitizerState{}
 		opts = append(opts, grdp.WithDigitizer(cfg.MaxTouchContacts))
 	}
-	if cfg.EnableGFX {
+	if !cfg.DisableGFX && remoteAlias == "" {
 		client.compositor = grdp.NewCompositor()
 		client.compositor.OnFrame = func(_ image.Rectangle) { client.gfxSerial++ }
 		opts = append(opts, grdp.WithGFX(client.compositor, client.videoOptions(sessionCtx, cfg)))
@@ -251,6 +251,14 @@ func (c *Client) SendInput(ev desktop.Event) error {
 			return nil
 		}
 		return desktop.ErrUnsupportedInput
+	case desktop.Scroll:
+		if err := ev.ValidateScroll(); err != nil {
+			return err
+		}
+		if ev.ScrollUnit != desktop.ScrollWheel120 {
+			return desktop.ErrUnsupportedInput
+		}
+		return c.c.MouseScroll(uint16(ev.Position.X), uint16(ev.Position.Y), ev.ScrollX, ev.ScrollY)
 	case desktop.Pointer:
 		if ev.Position.X < 0 || ev.Position.Y < 0 || ev.Position.X > 65535 || ev.Position.Y > 65535 {
 			return fmt.Errorf("rdp: invalid pointer position")
@@ -277,6 +285,18 @@ func (c *Client) SendInput(ev desktop.Event) error {
 		if ev.Buttons&16 != 0 && c.buttons&16 == 0 {
 			if e := c.c.MouseWheel(x, y, -120); e != nil {
 				return e
+			}
+		}
+		if c.c.HorizontalWheel() {
+			if ev.Buttons&32 != 0 && c.buttons&32 == 0 {
+				if err := c.c.MouseScroll(x, y, -120, 0); err != nil {
+					return err
+				}
+			}
+			if ev.Buttons&64 != 0 && c.buttons&64 == 0 {
+				if err := c.c.MouseScroll(x, y, 120, 0); err != nil {
+					return err
+				}
 			}
 		}
 		c.buttons = ev.Buttons

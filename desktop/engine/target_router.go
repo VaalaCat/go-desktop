@@ -263,7 +263,7 @@ func (b *BoundTarget) Input(ctx context.Context, e desktop.Event) error {
 	if !b.grant.AllowInput || e.Kind == desktop.Clipboard {
 		return desktop.ErrTargetDenied
 	}
-	if e.Kind == desktop.Key && !b.routes.Keys || e.Kind == desktop.Pointer && !b.routes.Pointer || e.Kind != desktop.Key && e.Kind != desktop.Pointer {
+	if e.Kind == desktop.Key && !b.routes.Keys || (e.Kind == desktop.Pointer || e.Kind == desktop.Scroll) && !b.routes.Pointer || e.Kind != desktop.Key && e.Kind != desktop.Pointer && e.Kind != desktop.Scroll {
 		return desktop.ErrUnsupportedInput
 	}
 	p, ok := b.view.(desktop.InputSink)
@@ -321,3 +321,10 @@ func (r *TargetRouter) BindAuthenticated(ctx context.Context, identity string, r
 }
 
 var _ desktop.TargetConnector = (*TargetRouter)(nil)
+
+func (b *BoundTarget) ScrollCapabilities() desktop.ScrollUnit {
+	if !b.grant.AllowInput || !b.routes.Pointer {
+		return 0
+	}
+	return desktop.ScrollCapabilities(b.view)
+}

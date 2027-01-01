@@ -31,19 +31,23 @@ import (
 type Options struct {
 	AllowResize                  bool // explicit authorization for native mode change, not driver installation
 	AllowVirtualOutputManagement bool // authorize enable/disable of existing INDIRECT_VIRTUAL targets only
-	// IndependentCursor explicitly selects cursor-free GDI capture and the
-	// Win32 shape/position side channel. Never silently downgrades DXGI.
+	// IndependentCursor prefers direct DXGI capture with its cursor side
+	// channel; cursor-free GDI and Win32 cursor metadata are the automatic
+	// fallback when duplication cannot open. RequireDXGI forbids fallback.
 	IndependentCursor bool
 	// TrustNativeDXGIDamage explicitly selects the experimental direct DXGI
 	// dirty/move-destination CPU staging implementation; never falls back to GDI.
 	TrustNativeDXGIDamage bool
 	// NativeSurfaces uses a single DXGI GPU texture source with optional native controls. CPU snapshots request explicit lazy staging readback.
 	NativeSurfaces bool
-	FPS            float64
-	MaxPixels      int
-	StartupTimeout time.Duration
-	AllowInput     bool
-	AllowClipboard bool // explicit permission to synchronize the system clipboard
+	// PreferNativeSurfaces tries a coherent texture capture with bounded
+	// startup, retaining the direct CPU DXGI/GDI paths as fallback.
+	PreferNativeSurfaces bool
+	FPS                  float64
+	MaxPixels            int
+	StartupTimeout       time.Duration
+	AllowInput           bool
+	AllowClipboard       bool // explicit permission to synchronize the system clipboard
 	// RequireDXGI forbids the GDI fallback. ShowsCursor instead requests GDI,
 	// since the DXGI sibling library does not compose the separate cursor.
 	RequireDXGI bool
@@ -67,6 +71,16 @@ func NewProvider(o Options) *Provider {
 	}
 	return &Provider{opt: o}
 }
+
+// Prefer direct duplication for independent-cursor capture as well as
+// explicit damage or rotated captures. It publishes damage patches without
+// relying on the cursor-free GDI path. NativeSurfaces remains a distinct
+// strict mode, handled before this choice.
+func preferDirectCPU(o Options, d sc.Display) bool {
+	rotated := d.Rotation >= sc.Rotation90 && d.Rotation <= sc.Rotation270
+	return !o.NativeSurfaces && !o.ShowsCursor && d.Duplicable() && (o.IndependentCursor || o.TrustNativeDXGIDamage || rotated)
+}
+
 func (p *Provider) Capabilities(ctx context.Context) (desktop.Capabilities, error) {
 	if e := ctx.Err(); e != nil {
 		return desktop.Capabilities{}, e
@@ -97,7 +111,7 @@ func (p *Provider) Capabilities(ctx context.Context) (desktop.Capabilities, erro
 		if p.opt.ShowsCursor && (p.opt.IndependentCursor || p.opt.RequireDXGI || p.opt.TrustNativeDXGIDamage || p.opt.NativeSurfaces) {
 			continue
 		}
-		nativeCursor := p.opt.NativeSurfaces || p.opt.TrustNativeDXGIDamage || rotatedDXGI
+		nativeCursor := p.opt.NativeSurfaces || p.opt.TrustNativeDXGIDamage || rotatedDXGI || preferDirectCPU(p.opt, d)
 		if p.opt.IndependentCursor && !nativeCursor && (p.opt.RequireDXGI || rotated || !winCursorAvailable()) {
 			continue
 		}
@@ -193,8 +207,8 @@ func (p *Provider) Open(ctx context.Context, spec desktop.Spec) (_ desktop.Deskt
 	if d.Rotation > sc.Rotation270 {
 		return nil, fmt.Errorf("windows: unsupported output rotation")
 	}
-	if p.opt.IndependentCursor && p.opt.RequireDXGI && !p.opt.NativeSurfaces && !p.opt.TrustNativeDXGIDamage && !rotatedDXGI {
-		return nil, fmt.Errorf("windows: independent cursor requires direct DXGI native/damage backend or cursor-free GDI")
+	if (p.opt.RequireDXGI || p.opt.TrustNativeDXGIDamage) && !d.Duplicable() {
+		return nil, fmt.Errorf("windows: selected display does not support DXGI duplication")
 	}
 	w, h := d.PixelWidth, d.PixelHeight
 	if w <= 0 || h <= 0 || int64(w)*int64(h) > int64(p.opt.MaxPixels) {
@@ -208,51 +222,50 @@ func (p *Provider) Open(ctx context.Context, spec desktop.Spec) (_ desktop.Deskt
 			return nil, e
 		}
 	}
-	var nativeCursor *cursorbackend.Poller
-	if p.opt.IndependentCursor && !p.opt.NativeSurfaces && !p.opt.TrustNativeDXGIDamage && !rotatedDXGI {
-		nativeCursor, e = newWinCursor(*d)
-		if e != nil {
-			return nil, e
-		}
-	}
 	var base *captured
-	if p.opt.NativeSurfaces {
-		if p.opt.TrustNativeDXGIDamage {
+	var nativeErr error
+	if p.opt.NativeSurfaces || p.opt.PreferNativeSurfaces && !p.opt.TrustNativeDXGIDamage && !p.opt.ShowsCursor && nativecapture.SupportsGPUDisplay(*d) {
+		if p.opt.NativeSurfaces && p.opt.TrustNativeDXGIDamage {
 			return nil, fmt.Errorf("windows: native surfaces and CPU-only DXGI damage mode are mutually exclusive")
 		}
-		source, err := nativecapture.NewProvider(nativecapture.Options{StartupTimeout: p.opt.StartupTimeout, IndependentCursor: p.opt.IndependentCursor}).Open(ctx, desktop.Spec{DisplayID: strconv.FormatUint(d.ID, 10)})
+		attempt, stopAttempt := ctx, func() {}
+		if !p.opt.NativeSurfaces {
+			attempt, stopAttempt = context.WithTimeout(ctx, min(3*time.Second, p.opt.StartupTimeout/3))
+		}
+		base, nativeErr = p.openNativeSurface(attempt, *d, image.Pt(w, h))
+		stopAttempt()
+		if nativeErr != nil && (p.opt.NativeSurfaces || ctx.Err() != nil) {
+			return nil, nativeErr
+		}
+	}
+	if base == nil && preferDirectCPU(p.opt, *d) {
+		// Direct duplication supplies native damage and independent pointer
+		// metadata. In automatic mode a failed driver's startup is not a
+		// fatal capability loss: reserve time for cursor-free GDI fallback.
+		strict := p.opt.RequireDXGI || p.opt.TrustNativeDXGIDamage || rotatedDXGI
+		probeCtx, stopProbe := ctx, func() {}
+		if !strict {
+			probeCtx, stopProbe = context.WithTimeout(ctx, min(3*time.Second, p.opt.StartupTimeout/2))
+		}
+		cpu, err := nativecapture.OpenCPUWithCursor(probeCtx, *d, p.opt.MaxPixels, p.opt.FPS, p.opt.IndependentCursor)
+		stopProbe()
 		if err != nil {
-			return nil, err
+			if strict || ctx.Err() != nil {
+				return nil, err
+			}
+			nativeErr = errors.Join(nativeErr, err)
+		} else {
+			base = &captured{cpu: cpu}
 		}
-		surface, ok := source.(frame.SurfaceSource)
-		if !ok {
-			source.Close()
-			return nil, frame.ErrSurfaceUnavailable
-		}
-		f, _, err := surface.SnapshotSurface(ctx)
-		if err == nil {
-			desc, de := f.Surface.Desc()
-			err = de
-			if err == nil && desc.Size != image.Pt(w, h) {
-				err = fmt.Errorf("windows: selected display texture changed dimensions")
+	}
+	if base == nil {
+		var nativeCursor *cursorbackend.Poller
+		if p.opt.IndependentCursor {
+			nativeCursor, e = newWinCursor(*d)
+			if e != nil {
+				return nil, errors.Join(nativeErr, e)
 			}
 		}
-		f.Close()
-		if err != nil {
-			source.Close()
-			return nil, err
-		}
-		base = &captured{gpu: source, expected: image.Pt(w, h)}
-	} else if p.opt.TrustNativeDXGIDamage || rotatedDXGI {
-		// The ordinary sibling duplication adapter reports raw rotation
-		// without correcting it. Route rotated DXGI to the normalized
-		// CPU backend rather than silently publishing sideways pixels.
-		cpu, e := nativecapture.OpenCPUWithCursor(ctx, *d, p.opt.MaxPixels, p.opt.FPS, p.opt.IndependentCursor)
-		if e != nil {
-			return nil, e
-		}
-		base = &captured{cpu: cpu}
-	} else {
 		backend := sc.BackendAuto
 		if p.opt.IndependentCursor {
 			backend = sc.BackendGDI
@@ -262,20 +275,32 @@ func (p *Provider) Open(ctx context.Context, spec desktop.Spec) (_ desktop.Deskt
 		}
 		stream, e := sc.CaptureDisplay(ctx, *d, sc.Options{Width: w, Height: h, QueueDepth: 3, FPS: p.opt.FPS, ShowsCursor: p.opt.ShowsCursor, Backend: backend})
 		if e != nil {
-			return nil, e
+			if nativeCursor != nil {
+				nativeCursor.Close()
+			}
+			return nil, errors.Join(nativeErr, e)
 		}
 		first, e := stream.WaitFrame(ctx)
 		if e != nil {
 			stream.Close()
-			return nil, fmt.Errorf("windows: first frame: %w", e)
+			if nativeCursor != nil {
+				nativeCursor.Close()
+			}
+			return nil, errors.Join(nativeErr, fmt.Errorf("windows: first frame: %w", e))
 		}
 		if first.Width != w || first.Height != h {
 			stream.Close()
+			if nativeCursor != nil {
+				nativeCursor.Close()
+			}
 			return nil, fmt.Errorf("windows: unexpected frame size: %dx%d", first.Width, first.Height)
 		}
 		store := framestore.NewStore(p.opt.MaxPixels)
 		if e = store.PublishBGRA(first.Pix, first.Stride, first.Width, first.Height, first.At); e != nil {
 			stream.Close()
+			if nativeCursor != nil {
+				nativeCursor.Close()
+			}
 			return nil, e
 		}
 		life, stop := context.WithCancel(context.Background())
@@ -300,6 +325,42 @@ func (p *Provider) Open(ctx context.Context, spec desktop.Spec) (_ desktop.Deskt
 		return nil, errors.Join(e, base.Close())
 	}
 	return &controlled{captured: base, native: m, controller: control.NewController(control.MAKCDriver{Client: m}, image.Pt(w, h), geometry, inputLayout), inputLayout: inputLayout, digitizer: newWinDigitizer(image.Pt(w, h), inputLayout)}, nil
+}
+
+// openNativeSurface verifies the first lease before publishing the selected
+// desktop. A rejected source is fully closed before any fallback starts.
+func (p *Provider) openNativeSurface(ctx context.Context, d sc.Display, size image.Point) (*captured, error) {
+	source, err := nativecapture.NewProvider(nativecapture.Options{StartupTimeout: p.opt.StartupTimeout, IndependentCursor: p.opt.IndependentCursor}).Open(ctx, desktop.Spec{DisplayID: strconv.FormatUint(d.ID, 10)})
+	if err != nil {
+		return nil, err
+	}
+	surface, ok := source.(frame.SurfaceSource)
+	if !ok {
+		source.Close()
+		return nil, frame.ErrSurfaceUnavailable
+	}
+	f, _, err := surface.SnapshotSurface(ctx)
+	if err == nil {
+		desc, de := f.Surface.Desc()
+		err = de
+		if err == nil && desc.Size != size {
+			err = fmt.Errorf("windows: selected display texture changed dimensions")
+		}
+	}
+	f.Close()
+	if err == nil {
+		// Automatic hybrid callers still need an exact CPU repair. Prove
+		// the initial surface/pixel readback can complete before selecting
+		// it; strict native-only capture deliberately keeps readback optional.
+		if !p.opt.NativeSurfaces {
+			_, _, err = desktop.ReadPixels(ctx, source)
+		}
+	}
+	if err != nil {
+		source.Close()
+		return nil, err
+	}
+	return &captured{gpu: source, expected: size}, nil
 }
 
 type captured struct {
@@ -476,4 +537,8 @@ func (d *controlled) validateInput(ctx context.Context) error {
 		return errors.Join(e, d.controller.ResetInput(ctx))
 	}
 	return nil
+}
+
+func (d *controlled) ScrollCapabilities() desktop.ScrollUnit {
+	return d.controller.ScrollCapabilities()
 }

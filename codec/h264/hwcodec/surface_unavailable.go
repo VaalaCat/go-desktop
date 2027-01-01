@@ -1,4 +1,4 @@
-//go:build !darwin && !(windows && (amd64 || arm64)) && !(linux && (amd64 || arm64)) && !(js && wasm)
+//go:build !darwin && !(windows && (amd64 || arm64)) && !(linux && !android && (amd64 || arm64)) && !(js && wasm)
 
 package hwcodec
 

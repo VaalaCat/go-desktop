@@ -216,8 +216,8 @@ func TestRegionCostGuardKeepsCheapExactDesktop(t *testing.T) {
 	for y := 96; y < 288; y++ {
 		for x := 128; x < 448; x++ {
 			p := src.Row(y, x, 1)
-			p[0] = 99
-			p[1] = 100
+			p[0] = byte(x)
+			p[1] = byte(y)
 			p[2] = 101
 		}
 	}
@@ -289,5 +289,165 @@ func TestNativeRegionUsesFullCoherentLease(t *testing.T) {
 	repaired, e := c.NextVisual(ctx)
 	if e != nil || repaired.Mode != VisualLossless || repaired.Sequence() != v.Sequence() || !bytes.Equal(repaired.Frame.Buffer.Pix, f.Pix) || d.released.Load() < 3 {
 		t.Fatal(repaired.Mode, e, d.released.Load())
+	}
+}
+
+func TestMixedDesktopProtectsStructuredLargeDamage(t *testing.T) {
+	base := solid(t, 640, 384, 10)
+	d, _ := memory.New(base)
+	defer d.Close()
+	var opens atomic.Int32
+	cfg := ServerConfig{TrustedStream: true, AllowJPEG: true, Hybrid: &AdaptiveVideoPolicy{EnterFrames: 1, Region: &RegionVideoPolicy{EnterFrames: 1}}, CPUVideoEncoder: func(context.Context, image.Point) (h264.Encoder, error) {
+		opens.Add(1)
+		return nil, frame.ErrSurfaceUnavailable
+	}}
+	ctx, c := connectHybrid(t, d, cfg)
+	defer c.Close()
+	first, e := c.NextVisual(ctx)
+	if e != nil || first.Mode != VisualLossless {
+		t.Fatal(first.Mode, e)
+	}
+	next := base.Clone()
+	for y := 0; y < next.Height; y++ {
+		row := next.Row(y, 0, next.Width)
+		for x := 0; x < next.Width; x++ {
+			v := byte(230)
+			if x%11 < 7 && y%19 < 9 {
+				v = 20
+			}
+			row[4*x], row[4*x+1], row[4*x+2] = v, v, v
+		}
+	}
+	if e = d.Publish(next); e != nil {
+		t.Fatal(e)
+	}
+	got, e := c.NextVisual(ctx)
+	if e != nil || got.Mode != VisualLossless || !bytes.Equal(got.Frame.Buffer.Pix, next.Pix) || opens.Load() != 0 {
+		t.Fatal("large structured change not kept exact", got.Mode, e, opens.Load())
+	}
+}
+
+func TestContentROINarrowsAndRejectsStructuredOverlay(t *testing.T) {
+	b := solid(t, 800, 600, 20)
+	group := image.Rect(128, 128, 512, 384)
+	photo := image.Rect(128, 128, 384, 384)
+	for y := group.Min.Y; y < group.Max.Y; y++ {
+		for x := group.Min.X; x < group.Max.X; x++ {
+			p := b.Row(y, x, 1)
+			if image.Pt(x, y).In(photo) {
+				p[0], p[1], p[2] = byte(x*3+y), byte(y*5+x), byte(x+y*7)
+			} else {
+				v := byte(240)
+				if x%13 < 7 && y%17 < 8 {
+					v = 12
+				}
+				p[0], p[1], p[2] = v, v, v
+			}
+		}
+	}
+	policy := RegionVideoPolicy{}.normalized()
+	candidate := contentROICandidate(b, []image.Rectangle{group}, b.Bounds(), policy)
+	if candidate != photo {
+		t.Fatalf("video over structured content: %v want %v", candidate, photo)
+	}
+	if !videoContentEligible(b, photo) || videoContentEligible(b, group) {
+		t.Fatal("mixed region guard incorrect")
+	}
+	// A structured overlay fails the fast-entry content check.
+	for y := photo.Min.Y; y < photo.Max.Y; y++ {
+		for x := photo.Min.X; x < photo.Min.X+128; x++ {
+			p := b.Row(y, x, 1)
+			v := byte(240)
+			if x%13 < 7 && y%17 < 8 {
+				v = 12
+			}
+			p[0], p[1], p[2] = v, v, v
+		}
+	}
+	if videoContentEligible(b, photo) {
+		t.Fatal("overlay passed the fast-entry content check")
+	}
+}
+
+func TestRegionVideoWithStructuredMotion(t *testing.T) {
+	for _, tc := range []struct {
+		name                           string
+		frames                         int
+		wantVideo                      bool
+		betweenRequests, waitForMotion time.Duration
+	}{
+		{"half second stays exact", 3, false, 250 * time.Millisecond, 0},
+		{"one second enters video and repairs on idle", 5, true, 250 * time.Millisecond, 0},
+		{"slow delivery preserves motion", 4, true, 800 * time.Millisecond, 0},
+		{"quiet capture resets motion", 5, false, 0, 600 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				base := solid(t, 640, 384, 10)
+				roi := image.Rect(96, 96, 448, 320)
+				key, delta := testAU(t)
+				var resets, frames, closed atomic.Int32
+				cfg := ServerConfig{Hybrid: &AdaptiveVideoPolicy{Region: &RegionVideoPolicy{MinSavings: -1}},
+					CPUVideoEncoder: func(context.Context, image.Point) (h264.Encoder, error) {
+						return &hybridFixtureEncoder{key: key, delta: delta, reset: &resets, frames: &frames, closed: &closed}, nil
+					}}
+				ctx, d, c, _ := connectJPEGTest(t, base, cfg, FeatureFrames|FeatureRegionVisual, nil)
+				if err := c.SetPictureCredit(1); err != nil {
+					t.Fatal(err)
+				}
+				nextJPEGTestVisual(t, ctx, c, VisualLossless)
+				var f *frame.Buffer
+				for i := range tc.frames {
+					if i != 0 {
+						time.Sleep(tc.betweenRequests)
+					}
+					// Alternate the edge of the moving region and draw structured glyphs.
+					f = base.Clone()
+					for y := roi.Min.Y; y < roi.Max.Y; y++ {
+						for x := roi.Min.X + 32*(i%2); x < roi.Max.X; x++ {
+							v := byte(65 + i*9)
+							if (x+i)%13 < 7 && (y+i)%17 < 8 {
+								v += 100
+							}
+							copy(f.Row(y, x, 1), []byte{v, v, v, 255})
+						}
+					}
+					want := VisualLossless
+					if tc.wantVideo && i == tc.frames-1 {
+						want = VisualRegion
+					}
+					var u VisualUpdate
+					if tc.waitForMotion == 0 {
+						u = publishJPEGTestVisual(t, ctx, d, c, f, want)
+					} else {
+						go func(f *frame.Buffer) {
+							time.Sleep(tc.waitForMotion)
+							if err := d.Publish(f); err != nil {
+								t.Error(err)
+							}
+						}(f)
+						u = nextJPEGTestVisual(t, ctx, c, want)
+					}
+					if want == VisualRegion && u.Region != roi {
+						t.Fatalf("video region %v; want %v", u.Region, roi)
+					}
+				}
+				if !tc.wantVideo {
+					return
+				}
+				time.Sleep(100 * time.Millisecond)
+				f = f.Clone()
+				for y := 270; y < 286; y++ {
+					for x := 200; x < 280; x++ {
+						copy(f.Row(y, x, 1), []byte{240, 240, 240, 255})
+					}
+				}
+				u := publishJPEGTestVisual(t, ctx, d, c, f, VisualRegion)
+				repair := nextJPEGTestVisual(t, ctx, c, VisualLossless)
+				if !repair.Reset || repair.Sequence() != u.Sequence() || !bytes.Equal(repair.Frame.Buffer.Pix, f.Pix) {
+					t.Fatal("idle repair did not restore exact pixels")
+				}
+			})
+		})
 	}
 }

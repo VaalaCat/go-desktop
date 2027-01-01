@@ -27,9 +27,45 @@ Verify it from a trusted channel before connecting.
 The native mode requests input and clipboard by default, subject to OS
 permissions and provider support; `--view-only` disables both. Select a
 monitor with an ID from `go-desktop displays` using `--display`, except on
-Wayland Portal where you must omit it and use the system picker. The CLI
-does not enable GFX or hardware AVC encoders; applications can configure
-these through the Go SDK.
+Wayland Portal where you must omit it and use the system picker. The server negotiates standard GFX automatically with capable clients.
+The Go client also offers GFX by default, with legacy bitmap fallback
+(`ClientConfig.DisableGFX` forces legacy). The default graphics policy keeps structured text and UI updates
+lossless and uses Progressive for costly continuous-image tiles, restoring
+stationary approximate tiles without waiting for the rest of the desktop.
+The standalone RDP command can force exact Planar with
+`--lossless-gfx`.
+
+With suitable `ServerConfig.AVC420Encoder` and/or
+`AVC444Encoder` factories, the server negotiates standard AVC and uses
+region masks inside GFX to compose changing image areas with exact
+text/solid/copy updates in the same logical frame. The coded AVC picture
+currently has full surface dimensions; the peer paints only the specified
+regions. A negotiated decoder is required. Encoder failure falls back to
+exact Planar; static approximate tiles are refined, and copy operations
+never sample approximate client pixels. `FullVideo` explicitly requests
+whole-picture AVC instead. Factory providers must respect the RDP full-range
+BT.709 and packed AVC444 sample conventions; no production FFmpeg or hardware
+provider dependency is imposed on the protocol module. The helper
+`server.AVC420FromYCbCr` explicitly converts BGRA to full-range BT.709 4:2:0
+before calling a sample-preserving planar encoder.
+
+The combined `go-desktop serve` command defaults to `--rdp-video auto`:
+it first probes the local hardware using private synthetic range samples and
+two ordered encoded pictures. If the probe passes, negotiated AVC420
+compresses continuous areas while text stays exact. `--rdp-video avc444`
+also offers dual-view AVC444/v2; this costs two encoded pictures, so it is
+not the default for photographic regions. `--rdp-video off` retains
+Progressive/Planar. Failed probes retain Progressive/Planar; individual
+negotiated encoder failures revert to exact Planar without breaking the
+session. The probe is a guard, not a certification of every GPU/driver or
+resolution. No FFmpeg binary is used by the running server.
+
+GFX flow control uses acknowledged decoded pictures, the peer-reported
+queue depth, and an outstanding-byte cap. Small updates can occupy additional
+credits on a high-delay path, whereas costly frames wait for delivery and
+the server then samples the latest capture. A missing-ACK peer receives
+bounded liveness probes rather than unlimited queued frames. These policies
+are independent of the host's transport.
 
 ## Optional password and persistent TLS identity
 

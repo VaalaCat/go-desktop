@@ -28,10 +28,13 @@ async function next(){
 }
 try{
  const initial=await next();assert(initial.isFullFrame);assert.equal(initial.rects[0].kind,'rgba');
+ assert(initial.deliveryID>0); assert.equal(a.reportNativePresentation(id,initial.deliveryID,2),0); assert.equal(a.reportNativePresentation(id,initial.deliveryID,3),0);
+ assert.equal(a.reportNativePresentation(id,initial.deliveryID,1),-1);
  let found=false,step=0;
  while(step<5&&!found){
   step++;assert.equal(a.sendKey(id,96+step,true),0);assert.equal(a.sendKey(id,96+step,false),0);
   const u=await next();assert.equal(u.width,384);assert.equal(u.height,256);
+  assert(u.deliveryID>initial.deliveryID);assert.equal(a.reportNativePresentation(id,u.deliveryID,2),0);
   const png=u.rects.find(r=>r.kind==='png'),jpeg=u.rects.find(r=>r.kind==='jpeg');
   if(png&&jpeg){
    assert.deepEqual([...png.data.subarray(0,8)],[137,80,78,71,13,10,26,10]);

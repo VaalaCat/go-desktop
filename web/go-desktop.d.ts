@@ -13,7 +13,8 @@ export interface RFBOptions {
  /** Server: permit standard Tight JPEG when negotiated. */
  allowJPEG?:boolean;
 }
-/** Direct Session creation flags: cursor=1, clipboard=2, input=4, JPEG=8, displays=16, resize=32. */
+/** Direct Session creation flags: cursor=1, clipboard=2, input=4, JPEG=8, displays=16, resize=32, server pixel scroll=64, server wheel120=128.
+ * Set 256 on a hybrid/region client only if it draws each video frame before drawing the next raster update. */
 export type NativeFlags = number;
 export interface CursorInfo {width:number;height:number;stride:number;x:number;y:number;hotspotX:number;hotspotY:number;visible:boolean;shapeId:number;bytes:number}
 export interface ClipboardSnapshot {sequence:number;text:string}
@@ -24,6 +25,11 @@ export interface DesktopRect {x:number;y:number;width:number;height:number}
  * Concatenate each rectangle's tightly packed rows in `rects` order. */
 export interface FrameDelta {width:number;height:number;sequence:number;base:number;full:boolean;rects:DesktopRect[];bytes:number;requiredBytes:number}
 export interface DesktopVisual {
+ readonly deliveryID?:number; // zero for preview or unnegotiated feedback
+ /** Milliseconds since the full wire reply arrived, on the local clock. */
+ readonly receiveAgeMs?:number;
+ readonly resumeID?:number;
+ readonly unchanged?:boolean;
  /** Decimal sequence for nativeDigitizer. Multiple updates can share a sequence; draw each in order. */
  sequence:string;
  width:number;
@@ -35,8 +41,8 @@ export interface DesktopVisual {
  /** Draw in order. RGBA is tightly packed; JPEG carries the original encoded tile bytes. */
  rects:(DesktopRect & {kind:"rgba"|"jpeg"|"png";data:Uint8Array})[];
  /** Independent transparent overlay. Apply reset/clear before painting rects.
-  * Async JPEG decodes must be discarded if a later change cleared or replaced the cell. */
- preview?: {reset:boolean;clear:DesktopRect[];rects:(DesktopRect & {kind:"jpeg";data:Uint8Array})[]};
+  * Async raster decodes must be discarded if a later change cleared or replaced the cell. */
+ preview?: {reset:boolean;clear:DesktopRect[];rects:(DesktopRect & {kind:"jpeg"|"png";data:Uint8Array})[]};
  /** Draw after the rectangles. Reset the decoder, not the canvas. */
  video?: {
   codec: VideoCodec;
@@ -57,7 +63,7 @@ export interface DisplayMode {ID:string;PixelSize:{X:number;Y:number};Current:bo
  * before later input. Never drop an unaccepted key or button release. */
 export type InputResult = 0 | -1 | -2 | -3;
 export interface NativeClipboardSnapshot extends ClipboardSnapshot {png:Uint8Array}
-export interface InputEvent {kind: 1 | 2 | 3 | 4 | 5; keysym: number; down: boolean; x: number; y: number; buttons: number; text: string; png?: Uint8Array}
+export interface InputEvent {kind: 1 | 2 | 3 | 4 | 5 | 8; keysym: number; down: boolean; x: number; y: number; buttons: number; text: string; png?: Uint8Array; unit?:1|2;dx?:number;dy?:number;end?:boolean;frameWidth?:number;frameHeight?:number}
 /** Optional direct Session extensions. Bits: files=1, semantic=2,
  * semantic actions=4, virtual outputs=8, virtual management=16.
  * Negotiated output also includes native touch=32 and pen=64 when input was requested.
@@ -135,6 +141,7 @@ export interface GoDesktopAPI {
  desktopCapabilities(session:number):number;
  /** Consume one ordered update, or null until ready. Do not skip or merge updates. */
  nextVisual(session:number):DesktopVisual|null;
+ reportNativePresentation(session:number,deliveryID:number,stage:2|3):InputResult;
  listDisplays(session:number):Promise<Display[]>;
  displayModes(session:number,id:string):Promise<DisplayMode[]>;
  setDisplayMode(session:number,id:string,modeID:string):Promise<void>;
@@ -143,6 +150,7 @@ export interface GoDesktopAPI {
  /** Percent is 1–100; each zero maximum is unlimited. Does not resize the remote display. */
  setOutputSize(session:number,percent:number,maxWidth:number,maxHeight:number):Promise<void>;
  /** 0 disables the target; otherwise 25–2000 milliseconds. */
+ setVisualPaused(session:number,paused:boolean):Promise<number>;
  setPictureLatency(session:number,milliseconds:number):Promise<void>;
  setColorDepth(session:number,depth:DesktopColorDepth):Promise<void>;
  /** Consume one recoverable input, text, clipboard or cursor error. Only the most recent 32 are retained. Display promises reject separately. */
@@ -167,6 +175,7 @@ export interface GoDesktopAPI {
  sendTouchFrame(session:number,metadata:string):InputResult;
  sendPenEvent(session:number,metadata:string):InputResult;
  sendClipboardContent(session:number,text:string,png:Uint8Array):InputResult;
+ setClipboardContent(session:number,text:string,png:Uint8Array):Promise<void>;
  publishClipboardContent(session:number,text:string,png:Uint8Array):number;
  nativeClipboardSnapshot(session:number):NativeClipboardSnapshot|null;
  cursorInfo(session:number):CursorInfo|null;
@@ -194,6 +203,7 @@ export interface GoDesktopAPI {
  publishFrame(session: number, bgra: Uint8Array, width: number, height: number): number;
  sendKey(session: number, keysym: number, down: boolean): InputResult;
  sendPointer(session: number, x: number, y: number, buttons: number, frameWidth: number, frameHeight: number): InputResult;
+ sendScroll(session:number,x:number,y:number,unit:1|2,dx:number,dy:number,frameWidth:number,frameHeight:number,end:boolean):InputResult;
  sendClipboard(session: number,text: string): InputResult;
  nextInput(session: number): InputEvent | null;
 }

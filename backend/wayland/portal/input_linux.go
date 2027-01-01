@@ -26,19 +26,23 @@ type controlled struct {
 	buttons         uint8
 	touches         map[uint32]uint32
 	touchGeneration uint64
+	scrollActive    bool
 	closed          bool
 	once            sync.Once
 	err             error
 }
 
 func (d *controlled) notify(ctx context.Context, method string, args ...any) error {
+	return d.notifyOptions(ctx, method, map[string]dbus.Variant{}, args...)
+}
+func (d *controlled) notifyOptions(ctx context.Context, method string, options map[string]dbus.Variant, args ...any) error {
 	d.mu.Lock()
 	failure := d.failure
 	d.mu.Unlock()
 	if failure != nil {
 		return failure
 	}
-	all := append([]any{d.session.handle, map[string]dbus.Variant{}}, args...)
+	all := append([]any{d.session.handle, options}, args...)
 	return d.session.bus.CallWithContext(ctx, ifaceRD+"."+method, 0, all...).Err
 }
 func (d *controlled) key(ctx context.Context, k keyEvent, down bool) error {
@@ -93,6 +97,8 @@ func (d *controlled) Input(ctx context.Context, e desktop.Event) error {
 			return desktop.ErrUnsupportedInput
 		}
 		return d.key(ctx, keyEvent{code: int32(e.Keysym)}, e.Down)
+	case desktop.Scroll:
+		return d.scroll(ctx, e)
 	case desktop.Pointer:
 		if e.Buttons&0x80 != 0 {
 			return desktop.ErrUnsupportedInput
@@ -162,6 +168,11 @@ func (d *controlled) reset(ctx context.Context, closing bool) error {
 		d.closed = true
 	}
 	var all []error
+	if d.scrollActive {
+		if err := d.finishScroll(ctx); err != nil {
+			all = append(all, err)
+		}
+	}
 	if touchErr := d.resetTouchesLocked(ctx); touchErr != nil {
 		// A timed-out release may have left a live compositor slot. Revoke
 		// the session rather than transfer control with uncertain contacts.
@@ -206,3 +217,44 @@ func (d *controlled) Close() error {
 
 var _ desktop.PhysicalKeySink = (*controlled)(nil)
 var _ desktop.InputSink = (*controlled)(nil)
+
+func (d *controlled) ScrollCapabilities() desktop.ScrollUnit { return desktop.ScrollPixels }
+func (d *controlled) finishScroll(ctx context.Context) error {
+	if !d.scrollActive {
+		return nil
+	}
+	err := d.notifyOptions(ctx, "NotifyPointerAxis", map[string]dbus.Variant{"finish": dbus.MakeVariant(true)}, float64(0), float64(0))
+	if err == nil {
+		d.scrollActive = false
+	}
+	return err
+}
+func (d *controlled) scroll(ctx context.Context, e desktop.Event) error {
+	if err := e.ValidateScroll(); err != nil {
+		return err
+	}
+	if e.ScrollUnit != desktop.ScrollPixels {
+		return desktop.ErrUnsupportedInput
+	}
+	d.mu.Lock()
+	size, logical := d.size, d.logical
+	d.mu.Unlock()
+	if !e.Position.In(image.Rectangle{Max: size}) || logical.X <= 0 || logical.Y <= 0 {
+		return desktop.ErrUnsupportedInput
+	}
+	if e.ScrollX != 0 || e.ScrollY != 0 {
+		x := float64(e.Position.X) * float64(logical.X) / float64(size.X)
+		y := float64(e.Position.Y) * float64(logical.Y) / float64(size.Y)
+		if err := d.notify(ctx, "NotifyPointerMotionAbsolute", d.node, x, y); err != nil {
+			return err
+		}
+		d.scrollActive = true
+		if err := d.notify(ctx, "NotifyPointerAxis", float64(e.ScrollX), float64(e.ScrollY)); err != nil {
+			return err
+		}
+	}
+	if e.ScrollEnd {
+		return d.finishScroll(ctx)
+	}
+	return nil
+}

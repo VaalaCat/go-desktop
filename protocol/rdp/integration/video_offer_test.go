@@ -65,7 +65,7 @@ func TestRealRDPAVCOfferLosslessFallback(t *testing.T) {
 		t.Fatal(e)
 	}
 	var calls atomic.Int32
-	c, e := client.Connect(ctx, fragmentConn{conn}, client.ClientConfig{Username: "fixture", Password: "test-only", CertificateFingerprint: pin, EnableGFX: true, Width: b.Width, Height: b.Height, H264Decoder: func(context.Context) (h264.YCbCrDecoder, error) {
+	c, e := client.Connect(ctx, fragmentConn{conn}, client.ClientConfig{Username: "fixture", Password: "test-only", CertificateFingerprint: pin, Width: b.Width, Height: b.Height, H264Decoder: func(context.Context) (h264.YCbCrDecoder, error) {
 		calls.Add(1)
 		return nil, errors.New("the fixture server must negotiate non-AVC fallback")
 	}})

@@ -13,6 +13,7 @@ import (
 	"github.com/VaalaCat/go-desktop/backend/memory"
 	"github.com/VaalaCat/go-desktop/desktop"
 	"github.com/VaalaCat/go-desktop/frame"
+	"github.com/VaalaCat/go-desktop/internal/testlink"
 	"github.com/VaalaCat/go-desktop/protocol/session"
 )
 
@@ -603,5 +604,303 @@ func TestViewportSessionColorDepth(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+type preciseDesktop struct{ *memory.Desktop }
+
+func (preciseDesktop) ScrollCapabilities() desktop.ScrollUnit { return desktop.ScrollPixels }
+
+type preciseProvider struct{ provider }
+
+func (p *preciseProvider) Open(ctx context.Context, spec desktop.Spec) (desktop.Desktop, error) {
+	d, err := p.provider.Open(ctx, spec)
+	if err != nil {
+		return nil, err
+	}
+	return preciseDesktop{d.(*memory.Desktop)}, nil
+}
+func TestPreciseScrollViewportCoordinates(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	p := &preciseProvider{}
+	s, err := Open(ctx, p, desktop.Spec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	src, _ := frame.New(800, 400, 0)
+	if err := p.last.Publish(src); err != nil {
+		t.Fatal(err)
+	}
+	v, err := s.AttachViewport(true, image.Pt(400, 400))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	ro, err := s.AttachViewport(false, image.Pt(400, 400))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	if desktop.ScrollCapabilities(v) != desktop.ScrollPixels || desktop.ScrollCapabilities(ro) != 0 {
+		t.Fatal("read-only or precise caps")
+	}
+	if _, _, err := desktop.ReadPixels(ctx, v); err != nil {
+		t.Fatal(err)
+	}
+	e := desktop.ScrollEvent(image.Pt(200, 200), desktop.ScrollPixels, -4, 7)
+	e.FrameSize = image.Pt(400, 400)
+	if err := v.(desktop.InputSink).Input(ctx, e); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-p.last.Events():
+		if got.Position != image.Pt(401, 201) || got.ScrollX != -4 || got.ScrollY != 7 || got.FrameSize != (image.Point{}) {
+			t.Fatal(got)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	e.Position = image.Pt(200, 5)
+	if err := v.(desktop.InputSink).Input(ctx, e); !errors.Is(err, desktop.ErrUnsupportedInput) {
+		t.Fatal("accepted letterbox scroll", err)
+	}
+}
+
+func TestAdaptiveViewportIndependentOfManualFit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	p := &provider{}
+	s, err := Open(ctx, p, desktop.Spec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	f, _ := frame.New(1920, 1080, 0)
+	if err = p.last.PublishOwned(f); err != nil {
+		t.Fatal(err)
+	}
+	v := s.AttachScaledViewport(true)
+	defer v.Close()
+	other := s.AttachScaledViewport(false)
+	defer other.Close()
+	manual := v.(desktop.OutputSizer)
+	adaptive := v.(desktop.AdaptiveOutputSizer)
+	check := func(want image.Point, prev frame.PixelFrame) frame.PixelFrame {
+		t.Helper()
+		got, _, e := desktop.ReadPixels(ctx, v)
+		if e != nil || got.Buffer.Bounds().Size() != want {
+			t.Fatalf("want %v, got %v, %v", want, got.Buffer.Bounds().Size(), e)
+		}
+		if prev.Buffer != nil && (got.Sequence <= prev.Sequence || got.Generation <= prev.Generation || got.InputGeneration != prev.InputGeneration) {
+			t.Fatalf("wrong geometry tokens %v -> %v", prev.Sequence, got.Sequence)
+		}
+		return got
+	}
+	if err = manual.SetOutputSize(ctx, 100, image.Pt(800, 600)); err != nil {
+		t.Fatal(err)
+	}
+	a := check(image.Pt(800, 450), frame.PixelFrame{})
+	if err = adaptive.SetAdaptiveOutputScale(ctx, 70); err != nil {
+		t.Fatal(err)
+	}
+	b := check(image.Pt(560, 314), a)
+	if err = manual.SetOutputSize(ctx, 50, image.Pt(320, 240)); err != nil {
+		t.Fatal(err)
+	}
+	c := check(image.Pt(224, 126), b)
+	if err = adaptive.SetAdaptiveOutputScale(ctx, 100); err != nil {
+		t.Fatal(err)
+	}
+	check(image.Pt(320, 180), c)
+	raw, _, err := desktop.ReadPixels(ctx, other)
+	if err != nil || raw.Buffer.Bounds().Size() != image.Pt(1920, 1080) {
+		t.Fatal("network scale affected another session", err)
+	}
+	// An input generated on an older transmitted size remains mapped
+	// independently of the most recently produced view.
+	event := desktop.Event{Kind: desktop.Pointer, Position: image.Pt(112, 63), FrameSize: image.Pt(224, 126), Buttons: 1}
+	if err = v.(desktop.InputSink).Input(ctx, event); err != nil {
+		t.Fatal(err)
+	}
+	mapping := frame.Viewport{Source: image.Pt(1920, 1080), Content: image.Rect(0, 0, 224, 126)}
+	want, _ := mapping.ToSource(event.Position)
+	select {
+	case got := <-p.last.Events():
+		if got.Position != want {
+			t.Fatal(got.Position, want)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}
+
+// Real Session messages over a bounded shaped byte stream. A stationary
+// capture must recover the user's manually fitted resolution without host
+// display resize or a new source frame.
+func TestAdaptiveViewportSessionAutoRestore(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+		defer cancel()
+		p := &provider{}
+		s, err := Open(ctx, p, desktop.Spec{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		base, _ := frame.New(960, 720, 0)
+		for i := 3; i < len(base.Pix); i += 4 {
+			base.Pix[i] = 255
+		}
+		if err = p.last.PublishOwned(base); err != nil {
+			t.Fatal(err)
+		}
+		v := s.AttachScaledViewport(false)
+		defer v.Close()
+		if err = v.(desktop.OutputSizer).SetOutputSize(ctx, 100, image.Pt(800, 600)); err != nil {
+			t.Fatal(err)
+		}
+		a, b, link := testlink.Pair(ctx, testlink.Profile{}, testlink.Profile{})
+		defer link.Close()
+		done := make(chan error, 1)
+		go func() {
+			done <- session.NewServer(v, session.ServerConfig{TrustedStream: true, AllowJPEG: true, JPEGQuality: 60, Pacing: &session.PacingPolicy{MinOutputScale: 70}}).ServeConn(ctx, a)
+		}()
+		defer func() { cancel(); a.Close(); <-done }()
+		c, err := session.Connect(ctx, b, session.ClientConfig{TrustedStream: true, Requested: session.FeatureFrames | session.FeatureHybridVisual | session.FeatureVisualRaster | session.FeatureOutputSize | session.FeatureRetainedExact})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		first, err := c.NextVisual(ctx)
+		if err != nil || first.Size() != image.Pt(800, 600) || first.Mode != session.VisualLossless {
+			t.Fatal(first.Size(), first.Mode, err)
+		}
+		link.Set(testlink.Profile{BitsPerSecond: 800_000, Delay: 80 * time.Millisecond}, testlink.Profile{BitsPerSecond: 512_000, Delay: 80 * time.Millisecond})
+		var last *frame.Buffer
+		seed := uint64(42)
+		changed := false
+		for i := 0; i < 24; i++ {
+			f, _ := frame.New(960, 720, 0)
+			for y := 0; y < f.Height; y++ {
+				row := f.Row(y, 0, f.Width)
+				for x := 0; x < f.Width; x++ {
+					seed ^= seed << 13
+					seed ^= seed >> 7
+					seed ^= seed << 17
+					// Smooth blocks are still costly at high motion, but
+					// resemble photo patches rather than binary text.
+					if x%4 == 0 {
+						row[x*4], row[x*4+1], row[x*4+2] = byte(seed), byte(seed>>8), byte(seed>>16)
+					} else {
+						copy(row[x*4:x*4+3], row[(x-1)*4:(x-1)*4+3])
+					}
+					row[x*4+3] = 255
+				}
+			}
+			last = f
+			if err = p.last.PublishOwned(f); err != nil {
+				t.Fatal(err)
+			}
+			vv, e := c.NextVisual(ctx)
+			if e != nil {
+				t.Fatalf("update %d: %v", i, e)
+			}
+			t.Logf("update %d: %v mode=%v", i, vv.Size(), vv.Mode)
+			if vv.Size().X < 800 {
+				changed = true
+				break
+			}
+		}
+		if !changed {
+			t.Fatal("no resolution adaptation under sustained weak-network motion")
+		}
+		// Network remains weak. With source settled, the full requested fit
+		// must eventually be sent as an exact image.
+		g, err := frame.NewScaledViewport(last.Bounds().Size(), 100, image.Pt(800, 600))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := g.Render(last)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for {
+			vv, e := c.NextVisual(ctx)
+			if e != nil {
+				t.Fatal("stationary recovery", e)
+			}
+			if vv.Size() != image.Pt(800, 600) || vv.Mode != session.VisualLossless {
+				continue
+			}
+			if diff, known := frame.ChangedBounds(want, vv.Frame.Buffer); !known || !diff.Empty() {
+				t.Fatal("restored resolution did not match source", diff)
+			}
+			t.Logf("restored exact full manual dimensions at %v", time.Now())
+			break
+		}
+	})
+}
+
+type motionHintProvider struct{ *provider }
+type motionHintDesktop struct{ desktop.Desktop }
+
+func (p *motionHintProvider) Open(ctx context.Context, spec desktop.Spec) (desktop.Desktop, error) {
+	d, e := p.provider.Open(ctx, spec)
+	if e != nil {
+		return nil, e
+	}
+	return &motionHintDesktop{d}, nil
+}
+func (d *motionHintDesktop) PixelSnapshot(ctx context.Context) (frame.PixelFrame, <-chan struct{}, error) {
+	f, ch, e := desktop.ReadPixels(ctx, d.Desktop)
+	if e == nil && f.Sequence > 1 {
+		f.Motion = frame.NewMotionHints(f.Sequence-1, []image.Point{{Y: 12}, {Y: 13}})
+	}
+	return f, ch, e
+}
+
+func TestScaledViewportProjectsSourceMotionAcrossOwnSequence(t *testing.T) {
+	ctx := t.Context()
+	p := &motionHintProvider{&provider{}}
+	s, e := Open(ctx, p, desktop.Spec{})
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer s.Close()
+	base, _ := frame.New(960, 720, 0)
+	if e = p.last.PublishOwned(base); e != nil {
+		t.Fatal(e)
+	}
+	v := s.AttachScaledViewport(false)
+	defer v.Close()
+	if e = v.(desktop.OutputSizer).SetOutputSize(ctx, 100, image.Pt(640, 480)); e != nil {
+		t.Fatal(e)
+	}
+	a, _, e := desktop.ReadPixels(ctx, v)
+	if e != nil {
+		t.Fatal(e)
+	}
+	moved := base.Clone()
+	for i := 0; i < len(moved.Pix); i += 4 {
+		moved.Pix[i] = byte(i / 4)
+	}
+	if e = p.last.PublishOwned(moved); e != nil {
+		t.Fatal(e)
+	}
+	b, _, e := desktop.ReadPixels(ctx, v)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if b.Motion.Base != a.Sequence || len(b.Motion.Vectors) != 1 || b.Motion.Vectors[0] != image.Pt(0, 8) {
+		t.Fatal(b.Motion, a.Sequence)
+	}
+	if e = v.(desktop.OutputSizer).SetOutputSize(ctx, 100, image.Pt(480, 360)); e != nil {
+		t.Fatal(e)
+	}
+	c, _, e := desktop.ReadPixels(ctx, v)
+	if e != nil || c.Motion.Base != 0 {
+		t.Fatal("old hint retained across geometry change", c.Motion, e)
 	}
 }

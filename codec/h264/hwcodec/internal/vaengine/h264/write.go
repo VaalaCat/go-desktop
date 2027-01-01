@@ -105,6 +105,10 @@ func writeVUI(w *bitstream.Writer, v *VUI) {
 	w.WriteFlag(false) // nal_hrd_parameters_present_flag
 	w.WriteFlag(false) // vcl_hrd_parameters_present_flag
 	w.WriteFlag(v.PicStructPresent)
+	writeBitstreamRestrictions(w, v)
+}
+
+func writeBitstreamRestrictions(w *bitstream.Writer, v *VUI) {
 	w.WriteFlag(v.BitstreamRestriction)
 	if v.BitstreamRestriction {
 		w.WriteFlag(v.MotionVectorsOverPicBoundaries)

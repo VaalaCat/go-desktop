@@ -14,7 +14,10 @@
 
 package rdp
 
-import "github.com/gen2brain/rdp/pdu"
+import (
+	"github.com/VaalaCat/go-desktop/desktop"
+	"github.com/gen2brain/rdp/pdu"
+)
 
 // MouseButton identifies a mouse button.
 type MouseButton int
@@ -126,4 +129,34 @@ func (c *Client) PressKey(code byte, extended bool) error {
 		return err
 	}
 	return c.KeyScancode(code, false, extended)
+}
+
+func (c *Client) HorizontalWheel() bool { return c.hwheel.Load() }
+
+// MouseScroll encodes exact signed nine-bit RDP wheel rotation events.
+func (c *Client) MouseScroll(x, y uint16, dx, dy int32) error {
+	if dx != 0 && !c.HorizontalWheel() {
+		return desktop.ErrUnsupportedInput
+	}
+	events := [][]byte{pdu.MouseEvent(pdu.PtrFlagsMove, x, y)}
+	for _, axis := range []struct {
+		flags  uint16
+		amount int32
+	}{{0x0400, dx}, {0x0200, -dy}} {
+		for amount := axis.amount; amount != 0; {
+			delta := max(int32(-256), min(int32(255), amount))
+			events = append(events, pdu.MouseEvent(axis.flags|uint16(delta&0x1ff), x, y))
+			amount -= delta
+			if len(events) == 15 {
+				if err := c.sendInput(events...); err != nil {
+					return err
+				}
+				events = events[:0]
+			}
+		}
+	}
+	if len(events) > 0 {
+		return c.sendInput(events...)
+	}
+	return nil
 }

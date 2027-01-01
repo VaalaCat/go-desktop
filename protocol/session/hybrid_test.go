@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/draw"
@@ -25,6 +26,8 @@ import (
 	"github.com/VaalaCat/go-desktop/backend/memory"
 	"github.com/VaalaCat/go-desktop/codec/h264"
 	"github.com/VaalaCat/go-desktop/codec/video"
+	"github.com/VaalaCat/go-desktop/desktop"
+	"github.com/VaalaCat/go-desktop/desktop/engine"
 	"github.com/VaalaCat/go-desktop/frame"
 	"github.com/VaalaCat/go-desktop/media"
 )
@@ -571,13 +574,151 @@ func noisyVisual(b *frame.Buffer, r image.Rectangle, seed uint64) *frame.Buffer 
 	return b
 }
 
+func TestHybridRasterAfterVideo(t *testing.T) {
+	for _, tc := range []struct {
+		name                                 string
+		allowRasterAfterVideo, retainedExact bool
+		videoMode, firstSmallUpdate          VisualMode
+	}{
+		{"full video with retained exact", true, true, VisualVideo, VisualRaster},
+		{"full video without retained exact", true, false, VisualVideo, VisualRaster},
+		{"old client", false, true, VisualVideo, VisualLossless},
+		{"region video", true, true, VisualRegion, VisualLossless},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				base := solid(t, 640, 384, 12)
+				d, err := memory.New(base)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer d.Close()
+				capture, err := engine.Open(ctx, startupCursorProvider{d}, desktop.Spec{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer capture.Close()
+				view := capture.AttachScaledViewport(true)
+				defer view.Close()
+
+				provider := &multiFixture{caps: []video.Capability{{Codec: media.H265, Encode: true}}}
+				cfg := ServerConfig{TrustedStream: true, AllowJPEG: true, VideoProvider: provider,
+					Hybrid:               &AdaptiveVideoPolicy{Region: &RegionVideoPolicy{}},
+					Pacing:               &PacingPolicy{TargetPictureLatency: 60 * time.Millisecond},
+					DisableRetainedExact: !tc.retainedExact,
+				}
+				if tc.videoMode == VisualRegion {
+					cfg.Hybrid.Region.EnterFrames = 1
+				}
+				a, b := net.Pipe()
+				preview := &testPreviewLane{limit: 32 << 10, changed: make(chan struct{}), packets: make(chan []byte, 64), done: make(chan struct{})}
+				done := make(chan error, 1)
+				go func() { done <- NewServer(view, cfg).ServeLanes(ctx, Lanes{Control: a, Preview: preview}) }()
+				defer func() { b.Close(); <-done }()
+				features := FeatureFrames | FeatureHybridVisual | FeatureVisualRaster | FeatureRegionVisual | FeatureOutputSize | FeatureRetainedExact
+				if tc.allowRasterAfterVideo {
+					features |= FeatureRasterAfterVideo
+				}
+				c, err := ConnectLanes(ctx, Lanes{Control: b, Preview: preview}, ClientConfig{
+					TrustedStream: true, Requested: features, VideoCodecs: []media.Codec{media.H265},
+					PictureWindow: 8, PictureBytesTarget: 256 << 10,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer c.Close()
+				if c.Features().Has(FeatureRasterAfterVideo) != tc.allowRasterAfterVideo || c.Features().Has(FeatureRetainedExact) != tc.retainedExact {
+					t.Fatalf("unexpected negotiated features: %#x", c.Features())
+				}
+				next := func() VisualUpdate {
+					t.Helper()
+					for {
+						u, err := c.NextVisual(ctx)
+						if err != nil {
+							t.Fatalf("NextVisual: %v", err)
+						}
+						if u.Mode != VisualPreview {
+							return u
+						}
+					}
+				}
+				publish := func(b *frame.Buffer) VisualUpdate {
+					t.Helper()
+					if err := d.Publish(b); err != nil {
+						t.Fatal(err)
+					}
+					return next()
+				}
+				initial := next()
+				if initial.Mode != VisualLossless {
+					t.Fatalf("initial mode %v", initial.Mode)
+				}
+				motion := base.Bounds()
+				if tc.videoMode == VisualRegion {
+					motion = image.Rect(256, 128, 576, 320)
+				}
+				var videoFrame *frame.Buffer
+				var update VisualUpdate
+				for seed := uint64(1); seed <= 3; seed++ {
+					videoFrame = noisyVisual(base, motion, seed)
+					update = publish(videoFrame)
+				}
+				if update.Mode != tc.videoMode {
+					t.Fatalf("motion mode %v; want %v", update.Mode, tc.videoMode)
+				}
+				if tc.videoMode == VisualVideo {
+					// Most of the picture returns to the exact baseline, so the
+					// retained repair can use a wire delta instead of a full frame.
+					videoFrame = noisyVisual(base, image.Rect(256, 128, 512, 320), 4)
+					if u := publish(videoFrame); u.Mode != VisualVideo {
+						t.Fatalf("last motion mode %v; want full video", u.Mode)
+					}
+				}
+				final := noisyVisual(videoFrame, image.Rect(0, 0, 128, 128), 4)
+				update = publish(final)
+				if update.Mode != tc.firstSmallUpdate {
+					t.Fatalf("first small update mode %v; want %v", update.Mode, tc.firstSmallUpdate)
+				}
+				if update.Mode == VisualRaster {
+					seq := update.Sequence()
+					update = next()
+					if update.Sequence() != seq {
+						t.Fatalf("idle repair sequence %d; want %d", update.Sequence(), seq)
+					}
+					wantBase := uint64(0)
+					if tc.retainedExact {
+						wantBase = initial.Sequence()
+					}
+					if update.Frame.DamageBase != wantBase {
+						t.Fatalf("idle repair baseline %d; want %d", update.Frame.DamageBase, wantBase)
+					}
+				}
+				if update.Mode != VisualLossless || !update.Reset || !bytes.Equal(update.Frame.Buffer.Pix, final.Pix) {
+					t.Fatalf("non-exact repair: mode %v, reset %v", update.Mode, update.Reset)
+				}
+				if tc.videoMode == VisualRegion {
+					// Neither changed area is large enough to start a new video region.
+					patches := noisyVisual(final, image.Rect(0, 0, 128, 192), 5)
+					patches = noisyVisual(patches, image.Rect(384, 0, 512, 192), 6)
+					update = publish(patches)
+					if update.Mode != VisualRaster {
+						t.Fatalf("mode after ROI repair %v; want raster", update.Mode)
+					}
+				}
+			})
+		})
+	}
+}
+
 func TestEncoderFailureAfterNegotiation(t *testing.T) {
 	t.Run("keeps JPEG through two encoding failures", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			base := solid(t, 640, 384, 12)
 			p := &multiFixture{caps: []video.Capability{{Codec: media.H265, Encode: true}}}
 			p.fail.Store(true)
-			ctx, d, c, _ := connectJPEGTest(t, base, ServerConfig{AllowJPEG: true, Hybrid: &AdaptiveVideoPolicy{}, VideoProvider: p}, FeatureFrames|FeatureHybridVisual|FeatureVisualRaster|FeatureRetainedExact, []media.Codec{media.H265})
+			ctx, d, c, _ := connectJPEGTest(t, base, ServerConfig{AllowJPEG: true, Hybrid: &AdaptiveVideoPolicy{}, VideoProvider: p, DisablePacing: true}, FeatureFrames|FeatureHybridVisual|FeatureVisualRaster|FeatureRetainedExact, []media.Codec{media.H265})
 			nextJPEGTestVisual(t, ctx, c, VisualLossless)
 			seed := uint64(0)
 			publish := func(mode VisualMode, opens int32) VisualUpdate {
@@ -1053,4 +1194,99 @@ func TestHybridNoRetainedExactDisablesAnchor(t *testing.T) {
 			t.Fatal("unnegotiated seed retained")
 		}
 	})
+}
+
+func TestVisualPauseResume(t *testing.T) {
+	for _, change := range []bool{false, true} {
+		t.Run(fmt.Sprintf("changed=%t", change), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			source, err := memory.New(solid(t, 64, 48, 5))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer source.Close()
+			a, b := net.Pipe()
+			done := make(chan error, 1)
+			go func() {
+				done <- NewServer(source, ServerConfig{TrustedStream: true, AllowJPEG: true}).ServeConn(ctx, a)
+			}()
+			defer func() { b.Close(); <-done }()
+			c, err := Connect(ctx, b, ClientConfig{TrustedStream: true, Requested: FeatureHybridVisual | FeatureVisualRaster | FeatureVisualPause})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			first, err := c.NextVisual(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = c.SetVisualPaused(ctx, true); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = c.SetVisualPaused(ctx, true); err != nil {
+				t.Fatal(err)
+			}
+			frames, failures := make(chan VisualUpdate, 1), make(chan error, 1)
+			go func() {
+				v, e := c.NextVisual(ctx)
+				if e != nil {
+					failures <- e
+				} else {
+					frames <- v
+				}
+			}()
+			if change {
+				if err = source.Publish(solid(t, 64, 48, 9)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			select {
+			case v := <-frames:
+				t.Fatalf("picture while paused: %v", v.Sequence())
+			case err := <-failures:
+				t.Fatal(err)
+			case <-time.After(20 * time.Millisecond):
+			}
+			id, err := c.SetVisualPaused(ctx, false)
+			if err != nil || id == 0 {
+				t.Fatalf("resume %d %v", id, err)
+			}
+			same, err := c.SetVisualPaused(ctx, false)
+			if err != nil || same != id {
+				t.Fatalf("repeated resume %d %v", same, err)
+			}
+			select {
+			case v := <-frames:
+				if v.ResumeID != id || v.Size() != first.Size() || ((v.Sequence() != first.Sequence()) != change) {
+					t.Fatalf("resumed visual %v %d %d", v.Mode, v.Sequence(), v.ResumeID)
+				}
+			case err := <-failures:
+				t.Fatal(err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+		})
+	}
+}
+
+func TestVisualProtocolDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		wire []byte
+		want string
+	}{
+		{"header", []byte{4, 1, 0, 0, 1}, "viewer.visual_header length=5"},
+		{"raster after region", []byte{4, 0, 0, 0, 1}, "viewer.raster_transition previous=3 next=4 seq=182"},
+		{"unknown mode", []byte{99, 0, 0, 0, 1}, "viewer.visual_mode previous=3 next=99 seq=182"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := Client{n: negotiation{features: FeatureVisualRaster}, visualMode: VisualRegion, visualSeq: 182}
+			_, err := c.applyVisual(tc.wire)
+			if !errors.Is(err, ErrProtocol) || err.Error() != ErrProtocol.Error()+": "+tc.want {
+				t.Fatalf("got %v; want %s", err, tc.want)
+			}
+			t.Log(err)
+		})
+	}
 }

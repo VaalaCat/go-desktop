@@ -675,8 +675,11 @@ func TestPacingPictureLatencyBudget(t *testing.T) {
 // sample fits under the normal 128 KiB threshold, yet is too expensive on
 // the weak link. The new opt-in can use JPEG, then refine the final frame.
 func TestPacingPictureLatencyNegotiatedVisual(t *testing.T) {
-	for _, optIn := range []bool{false, true} {
-		t.Run(map[bool]string{false: "default", true: "opt-in"}[optIn], func(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		disable, override, lossy bool
+	}{{"default", false, false, true}, {"disabled", true, false, false}, {"peer-opt-in", true, true, true}} {
+		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 				defer cancel()
@@ -689,7 +692,7 @@ func TestPacingPictureLatencyNegotiatedVisual(t *testing.T) {
 				a, b := net.Pipe()
 				link := &rateLink{Conn: a}
 				link.bitsPerSecond.Store(1_000_000)
-				p := &PacingPolicy{}
+				p := &PacingPolicy{DisablePictureLatency: tc.disable}
 
 				cfg := ServerConfig{TrustedStream: true, AllowJPEG: true, Hybrid: &AdaptiveVideoPolicy{}, Pacing: p}
 				done := make(chan error, 1)
@@ -704,7 +707,7 @@ func TestPacingPictureLatencyNegotiatedVisual(t *testing.T) {
 				if !c.Features().Has(FeaturePictureLatency) {
 					t.Fatal("picture latency control was not negotiated")
 				}
-				if optIn {
+				if tc.override {
 					if err = c.SetPictureLatency(ctx, 120*time.Millisecond); err != nil {
 						t.Fatal(err)
 					}
@@ -725,10 +728,10 @@ func TestPacingPictureLatencyNegotiatedVisual(t *testing.T) {
 						lossy++
 					}
 				}
-				if (lossy > 0) != optIn {
-					t.Fatalf("lossy=%d with opt-in=%v", lossy, optIn)
+				if (lossy > 0) != tc.lossy {
+					t.Fatalf("lossy=%d expected=%v", lossy, tc.lossy)
 				}
-				if optIn {
+				if tc.lossy {
 					repaired := nextJPEGTestVisual(t, ctx, c, VisualLossless)
 					if repaired.Sequence() != u.Sequence() || !bytes.Equal(repaired.Frame.Buffer.Pix, last.Pix) {
 						t.Fatal("idle repair did not match the final generation")
@@ -809,5 +812,94 @@ func TestConfiguredJPEGCaps(t *testing.T) {
 		if r.quality != q {
 			t.Fatal("did not recover to configured ceiling", q, r.quality)
 		}
+	}
+}
+
+// A large non-scroll update need not block the first visible picture while
+// the transport learns its capacity. The latency objective chooses a much
+// smaller mixed raster candidate immediately; with no objective, retain
+// the sustained-motion threshold.
+func TestLatencyObjectiveAvoidsFirstLargeExactPicture(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		target time.Duration
+		want   VisualMode
+	}{
+		{"responsive", 120 * time.Millisecond, VisualRaster},
+		{"no objective", 0, VisualLossless},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				base := solid(t, 640, 384, 12)
+				cfg := ServerConfig{AllowJPEG: true, Hybrid: &AdaptiveVideoPolicy{}, Pacing: &PacingPolicy{TargetPictureLatency: tc.target}}
+				ctx, d, c, _ := connectJPEGTest(t, base, cfg, FeatureFrames|FeatureHybridVisual|FeatureVisualRaster|FeatureRetainedExact, nil)
+				nextJPEGTestVisual(t, ctx, c, VisualLossless)
+				next := noisyVisual(base, image.Rect(128, 0, 640, 384), 99)
+				got := publishJPEGTestVisual(t, ctx, d, c, next, tc.want)
+				if got.Sequence() != 2 {
+					t.Fatalf("wrong acquisition: %d", got.Sequence())
+				}
+				if tc.want == VisualRaster {
+					repair := nextJPEGTestVisual(t, ctx, c, VisualLossless)
+					if repair.Sequence() != 2 || !bytes.Equal(repair.Frame.Buffer.Pix, next.Pix) {
+						t.Fatal("exact idle repair did not retain current image")
+					}
+				}
+			})
+		})
+	}
+}
+
+type resolutionRecorder struct{ scales []int }
+
+func (r *resolutionRecorder) SetAdaptiveOutputScale(_ context.Context, scale int) error {
+	r.scales = append(r.scales, scale)
+	return nil
+}
+
+func TestAdaptiveResolutionRequiresSustainedLossyDeliveryPressure(t *testing.T) {
+	cfg := ServerConfig{AllowJPEG: true, Pacing: &PacingPolicy{MinOutputScale: 70}}
+	r := newRateController(cfg)
+	rec := &resolutionRecorder{}
+	r.resolutionSink = rec
+	r.resolutionSize = image.Pt(1920, 1080)
+	now := time.Unix(200, 0)
+	observe := func(bytes int, elapsed time.Duration, lossy bool) {
+		now = now.Add(elapsed + 50*time.Millisecond)
+		r.observe(now.Add(-elapsed), now.Add(-elapsed), now, bytes, 2, lossy)
+	}
+	// Many slow, exact text/copy updates must never lower resolution.
+	for i := 0; i < 8; i++ {
+		observe(128<<10, 500*time.Millisecond, false)
+	}
+	if r.resolution.Scale() != 100 {
+		t.Fatal("exact mode reduced resolution")
+	}
+	// Fast small updates and slow pure RTT do not trigger a resolution cut.
+	r.budgetBad, r.budgetGood, r.writeGoodput = 0, 0, 0
+	for i := 0; i < 8; i++ {
+		observe(1024, 300*time.Millisecond, true)
+	}
+	if r.resolution.Scale() != 100 {
+		t.Fatal("tiny samples reduced resolution")
+	}
+	for i := 0; i < 8; i++ {
+		observe(128<<10, 600*time.Millisecond, true)
+	}
+	if r.resolution.Scale() != 70 {
+		t.Fatal("sustained pressure did not lower to configured floor", r.resolution.Scale())
+	}
+	if err := r.applyResolution(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.scales) != 1 || rec.scales[0] != 70 {
+		t.Fatal(rec.scales)
+	}
+	if err := r.applyResolution(t.Context()); err != nil || len(rec.scales) != 1 {
+		t.Fatal("duplicate update", err)
+	}
+	r.resolution.Restore(now)
+	if err := r.applyResolution(t.Context()); err != nil || len(rec.scales) != 2 || rec.scales[1] != 100 {
+		t.Fatal("not restored", rec.scales, err)
 	}
 }

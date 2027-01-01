@@ -47,11 +47,20 @@ func (p *DeltaPlanner) Reset() { *p = DeltaPlanner{} }
 
 // Plan verifies and remembers a useful vector for a subsequent update.
 func (p *DeltaPlanner) Plan(previous, current frame.PixelReader, hints []image.Rectangle, limit int, allowCopy, allowSparse bool) DeltaPlan {
+	return p.PlanWithMotionHints(previous, current, hints, limit, allowCopy, allowSparse, nil)
+}
+
+// PlanWithMotionHints reuses OS/source-nominated offsets before image-based
+// motion discovery. Candidates never authorize a copy until verification.
+func (p *DeltaPlanner) PlanWithMotionHints(previous, current frame.PixelReader, hints []image.Rectangle, limit int, allowCopy, allowSparse bool, motions []image.Point) DeltaPlan {
 	var d DeltaPlan
+	if allowCopy {
+		d = PlanSourceMotion(previous, current, hints, limit, motions)
+	}
 	priorHints, priorCount := p.repairHints, p.repairCount
 	// Recent broad, single-vector tile plans can be reverified without
 	// a second motion search. If coverage falls materially, redo discovery.
-	if hints == nil && allowCopy && allowSparse && p.broadMotion && current != nil {
+	if !d.Prepared && hints == nil && allowCopy && allowSparse && p.broadMotion && current != nil {
 		if damage, copies, repairs, ok := frame.PlanTranslationFrom(previous, current, current.Bounds(), p.motion, limit); ok {
 			var moved, residual int64
 			for _, c := range copies {
@@ -118,6 +127,44 @@ func (p *DeltaPlanner) Plan(previous, current frame.PixelReader, hints []image.R
 				}
 				p.repairHints[p.repairCount] = v
 				p.repairCount++
+			}
+		}
+	}
+	return d
+}
+
+// PlanSourceMotion verifies producer-nominated offsets against actual prior
+// and current exact pixels. It returns an empty, unprepared plan on failure;
+// callers continue with normal discovery. In-place protocol adapters must
+// order and validate copy dependencies before emitting them.
+func PlanSourceMotion(previous, current frame.PixelReader, hints []image.Rectangle, limit int, motions []image.Point) DeltaPlan {
+	var d DeltaPlan
+	if previous != nil && current != nil && previous.Bounds() == current.Bounds() && len(motions) > 0 {
+		candidates := frame.NewMotionHints(1, motions).Vectors
+		region := current.Bounds()
+		if hints != nil {
+			region = image.Rectangle{}
+			for _, r := range hints {
+				if r.Empty() || !r.In(current.Bounds()) {
+					region = image.Rectangle{}
+					break
+				}
+				region = region.Union(r)
+			}
+		}
+		if !region.Empty() {
+			if len(candidates) > 1 {
+				if damage, copies, repairs, ok := frame.PlanMultiTranslationFrom(previous, current, hints, limit, candidates); ok {
+					d = DeltaPlan{damage, copies, repairs, true}
+				}
+			}
+			for _, motion := range candidates {
+				if d.Prepared {
+					break
+				}
+				if damage, copies, repairs, ok := frame.PlanTranslationFrom(previous, current, region, motion, limit); ok {
+					d = DeltaPlan{damage, copies, repairs, true}
+				}
 			}
 		}
 	}

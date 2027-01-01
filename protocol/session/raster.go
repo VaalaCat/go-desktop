@@ -8,6 +8,7 @@ import (
 	"image/png"
 
 	"github.com/VaalaCat/go-desktop/frame"
+	"github.com/VaalaCat/go-desktop/internal/visual"
 )
 
 const (
@@ -171,31 +172,37 @@ func prepareRasterQuality(f frame.PixelFrame, previous frame.PixelReader, dirty 
 		for y := r.Min.Y; y < r.Max.Y; y += rasterTileSide {
 			for x := r.Min.X; x < r.Max.X; x += rasterTileSide {
 				tile := image.Rect(x, y, min(x+rasterTileSide, r.Max.X), min(y+rasterTileSide, r.Max.Y))
-				changed := false
-				for yy := tile.Min.Y; yy < tile.Max.Y; yy++ {
-					if !bytes.Equal(previous.Row(yy, x, tile.Dx()), f.Buffer.Row(yy, x, tile.Dx())) {
-						changed = true
-						break
+				// Dirty rectangles can contain both scrolling text and moving imagery.
+				// Partition by local structure, not dirty-area size. Homogeneous
+				// regions keep a single image and wire header.
+				for _, region := range visual.Partition(f.Buffer, tile, 256) {
+					rect := region.Rect
+					changed := false
+					for yy := rect.Min.Y; yy < rect.Max.Y; yy++ {
+						if !bytes.Equal(previous.Row(yy, rect.Min.X, rect.Dx()), f.Buffer.Row(yy, rect.Min.X, rect.Dx())) {
+							changed = true
+							break
+						}
 					}
+					if !changed {
+						continue
+					}
+					pixels := image.NewRGBA(rect)
+					for yy := rect.Min.Y; yy < rect.Max.Y; yy++ {
+						src := f.Buffer.Row(yy, rect.Min.X, rect.Dx())
+						dst := pixels.Pix[pixels.PixOffset(rect.Min.X, yy):]
+						frame.SwapRedBlue(dst, src, true)
+					}
+					codec, data, err := encodeRasterTile(pixels, quality, region.Content)
+					if err != nil {
+						return nil, err
+					}
+					remaining -= rasterRectHeader + len(data)
+					if remaining < 0 {
+						return nil, ErrProtocol
+					}
+					update.Rects = append(update.Rects, RasterRect{Rect: rect, Codec: codec, Data: data})
 				}
-				if !changed {
-					continue
-				}
-				pixels := image.NewRGBA(tile)
-				for yy := tile.Min.Y; yy < tile.Max.Y; yy++ {
-					src := f.Buffer.Row(yy, x, tile.Dx())
-					dst := pixels.Pix[pixels.PixOffset(x, yy):]
-					frame.SwapRedBlue(dst, src, true)
-				}
-				codec, data, err := encodeRasterTile(pixels, quality)
-				if err != nil {
-					return nil, err
-				}
-				remaining -= rasterRectHeader + len(data)
-				if remaining < 0 {
-					return nil, ErrProtocol
-				}
-				update.Rects = append(update.Rects, RasterRect{Rect: tile, Codec: codec, Data: data})
 			}
 		}
 	}
@@ -209,24 +216,34 @@ func prepareRasterQuality(f frame.PixelFrame, previous frame.PixelReader, dirty 
 	return wrapVisual(VisualRaster, body, limit)
 }
 
-// Small, cheap exact rectangles (typically typed glyphs, selection changes
-// and controls) should not become blurry because a different region moves.
-// A bounded PNG probe avoids doing two full video encodes on every picture.
-// Prefer exact if it fits a small wire budget; otherwise use JPEG.
-func encodeRasterTile(pixels *image.RGBA, quality int) (RasterCodec, []byte, error) {
-	if pixels.Rect.Dx()*pixels.Rect.Dy() <= 128*128 {
-		var encoded bytes.Buffer
+// Keep structured desktop content exact when its compressed cost is
+// reasonable, including large text regions during a lossy motion run.
+// An independently decodable photo tile is still JPEG. This does not
+// promise semantic recognition or exact quality in unrestricted weak links.
+func encodeRasterTile(pixels *image.RGBA, quality int, content visual.Content) (RasterCodec, []byte, error) {
+	area := pixels.Rect.Dx() * pixels.Rect.Dy()
+	var exact bytes.Buffer
+	if content == visual.Structured || area <= 128*128 {
 		encoder := png.Encoder{CompressionLevel: png.BestSpeed}
-		if err := encoder.Encode(&encoded, pixels); err != nil {
+		if err := encoder.Encode(&exact, pixels); err != nil {
 			return 0, nil, err
 		}
-		if encoded.Len() <= 4096 {
-			return RasterPNG, encoded.Bytes(), nil
+		budget := 4096
+		if content == visual.Structured {
+			// Keep the independently coded text budget bounded and reduce it
+			// with the negotiated lossy quality when the link is congested.
+			budget = max(budget, min(64<<10, area*normalizeJPEGQuality(quality)/400))
+		}
+		if exact.Len() <= budget {
+			return RasterPNG, exact.Bytes(), nil
 		}
 	}
 	var encoded bytes.Buffer
 	if err := jpeg.Encode(&encoded, pixels, &jpeg.Options{Quality: quality}); err != nil {
 		return 0, nil, err
+	}
+	if content == visual.Structured && exact.Len() > 0 && exact.Len() <= encoded.Len() {
+		return RasterPNG, exact.Bytes(), nil
 	}
 	return RasterJPEG, encoded.Bytes(), nil
 }

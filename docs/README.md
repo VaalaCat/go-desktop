@@ -23,6 +23,7 @@
   and grant control to the intended client.
 - [Target sessions](guides/target-sessions.md): publish a selected display,
   window, or application where supported.
+- [Precise scrolling](guides/precise-scroll.md): native pixel/wheel units and browser input.
 - [Digitizer input](guides/digitizer.md) and
   [RDP touch and pen](guides/rdp-digitizer.md): negotiate and send touch or pen input.
 - [Adaptive pacing](guides/adaptive-pacing.md) and

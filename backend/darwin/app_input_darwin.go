@@ -21,15 +21,16 @@ import (
 
 type cgAppPoint struct{ X, Y float64 }
 type macAppAPI struct {
-	source  func(int32) uintptr
-	key     func(uintptr, uint16, bool) uintptr
-	mouse   func(uintptr, uint32, cgAppPoint, uint32) uintptr
-	wheel   func(uintptr, uint32, uint32, int32, int32, int32) uintptr
-	post    func(int32, uintptr)
-	flags   func(uintptr, uint64)
-	integer func(uintptr, uint32, int64)
-	unicode func(uintptr, uintptr, *uint16)
-	release func(uintptr)
+	source   func(int32) uintptr
+	key      func(uintptr, uint16, bool) uintptr
+	mouse    func(uintptr, uint32, cgAppPoint, uint32) uintptr
+	wheel    func(uintptr, uint32, uint32, int32, int32, int32) uintptr
+	location func(uintptr, cgAppPoint)
+	post     func(int32, uintptr)
+	flags    func(uintptr, uint64)
+	integer  func(uintptr, uint32, int64)
+	unicode  func(uintptr, uintptr, *uint16)
+	release  func(uintptr)
 }
 
 var appAPIOnce = sync.OnceValues(func() (*macAppAPI, error) {
@@ -46,7 +47,7 @@ var appAPIOnce = sync.OnceValues(func() (*macAppAPI, error) {
 		h    uintptr
 		name string
 		dst  any
-	}{{cg, "CGEventSourceCreate", &a.source}, {cg, "CGEventCreateKeyboardEvent", &a.key}, {cg, "CGEventCreateMouseEvent", &a.mouse}, {cg, "CGEventCreateScrollWheelEvent2", &a.wheel}, {cg, "CGEventPostToPid", &a.post}, {cg, "CGEventSetFlags", &a.flags}, {cg, "CGEventSetIntegerValueField", &a.integer}, {cg, "CGEventKeyboardSetUnicodeString", &a.unicode}, {cf, "CFRelease", &a.release}} {
+	}{{cg, "CGEventSourceCreate", &a.source}, {cg, "CGEventCreateKeyboardEvent", &a.key}, {cg, "CGEventCreateMouseEvent", &a.mouse}, {cg, "CGEventCreateScrollWheelEvent2", &a.wheel}, {cg, "CGEventSetLocation", &a.location}, {cg, "CGEventPostToPid", &a.post}, {cg, "CGEventSetFlags", &a.flags}, {cg, "CGEventSetIntegerValueField", &a.integer}, {cg, "CGEventKeyboardSetUnicodeString", &a.unicode}, {cf, "CFRelease", &a.release}} {
 		p, e := purego.Dlsym(v.h, v.name)
 		if e != nil {
 			return nil, e
@@ -263,7 +264,7 @@ func (d *macAppDriver) Wheel(ctx context.Context, n int) error {
 	return d.send(ctx, d.api.wheel(d.source, 1, 1, int32(n), 0, 0))
 }
 func (d *macAppDriver) HWheel(ctx context.Context, n int) error {
-	return d.send(ctx, d.api.wheel(d.source, 1, 2, 0, int32(n), 0))
+	return d.send(ctx, d.api.wheel(d.source, 1, 2, 0, -int32(n), 0))
 }
 
 // macAppControl wraps only a previously authorized child capture and uses
@@ -436,3 +437,22 @@ var _ desktop.InputSink = (*macAppControl)(nil)
 var _ desktop.PhysicalKeySink = (*macAppControl)(nil)
 var _ desktop.TextSink = (*macAppControl)(nil)
 var _ desktop.ApplicationTargetProvider = (*Provider)(nil)
+
+func (c *macAppControl) ScrollCapabilities() desktop.ScrollUnit {
+	return c.controller.ScrollCapabilities()
+}
+func (d *macAppDriver) ScrollCapabilities() desktop.ScrollUnit { return desktop.ScrollPixels }
+func (d *macAppDriver) PreciseScroll(ctx context.Context, e desktop.Event) error {
+	if e.ScrollUnit != desktop.ScrollPixels {
+		return desktop.ErrUnsupportedInput
+	}
+	if e.ScrollX == 0 && e.ScrollY == 0 {
+		return nil
+	}
+	ev := d.api.wheel(d.source, 0, 2, -e.ScrollY, -e.ScrollX, 0)
+	if ev == 0 {
+		return desktop.ErrUnsupportedInput
+	}
+	d.api.location(ev, cgAppPoint{float64(d.pos.X), float64(d.pos.Y)})
+	return d.send(ctx, ev)
+}

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"image"
 	"io"
+	"runtime"
 	"sync/atomic"
 
 	"github.com/VaalaCat/go-desktop/codec/video"
@@ -62,6 +63,9 @@ func mapError(err error) error {
 	}
 }
 func (p Provider) Probe(ctx context.Context) ([]video.Capability, error) {
+	if runtime.GOOS == "android" {
+		return probePlatformCPUDecoder(ctx)
+	}
 	caps, cpuErr := hw.Probe(ctx)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()

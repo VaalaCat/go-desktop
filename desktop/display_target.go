@@ -295,3 +295,7 @@ func (a *DisplayTargetAdapter) CloseTargets() error {
 	}
 	return nil
 }
+
+func (d *displayBoundSource) ScrollCapabilities() ScrollUnit {
+	return ScrollCapabilities(d.d)
+}

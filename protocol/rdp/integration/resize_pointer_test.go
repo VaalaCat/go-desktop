@@ -135,7 +135,7 @@ func TestRealRDPDisplayControlAndCursor(t *testing.T) {
 			if e != nil {
 				t.Fatal(e)
 			}
-			c, e := client.Connect(ctx, fragmentConn{raw}, client.ClientConfig{Username: "fixture", Password: "test-only", CertificateFingerprint: pin, Width: 640, Height: 360, EnableGFX: gfx, EnableCursor: true})
+			c, e := client.Connect(ctx, fragmentConn{raw}, client.ClientConfig{Username: "fixture", Password: "test-only", CertificateFingerprint: pin, Width: 640, Height: 360, DisableGFX: !gfx, EnableCursor: true})
 			if e != nil {
 				t.Fatal(e)
 			}

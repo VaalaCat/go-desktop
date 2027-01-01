@@ -79,6 +79,11 @@ func (s *Session) SnapshotFrame(ctx context.Context, mode frame.SnapshotMode) (f
 				s.snapDamage = nil
 				s.snapTrail = nil
 			}
+			if sameDomain {
+				s.snapMotion = frame.NewMotionHints(p.sequence, snap.Motion.Since(p.raw))
+			} else {
+				s.snapMotion = frame.MotionHints{}
+			}
 			s.snapIdentity = sequenceState{generation: g, sequence: next, raw: raw}
 			s.snapDomain = domain
 			s.snapLastZero = nil
@@ -88,7 +93,7 @@ func (s *Session) SnapshotFrame(ctx context.Context, mode frame.SnapshotMode) (f
 		}
 		snap.Sequence = s.snapIdentity.sequence
 		snap.Generation = g
-		snap.DamageBase, snap.Damage, snap.DamageTrail = s.snapDamageBase, s.snapDamage, s.snapTrail
+		snap.DamageBase, snap.Damage, snap.DamageTrail, snap.Motion = s.snapDamageBase, s.snapDamage, s.snapTrail, s.snapMotion
 		s.mu.Unlock()
 		return snap, ch, nil
 	}

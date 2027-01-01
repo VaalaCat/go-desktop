@@ -332,6 +332,14 @@ func main() {
 			return nil
 		}
 		out := map[string]any{"kind": int(e.Kind), "keysym": float64(e.Keysym), "down": e.Down, "x": e.Position.X, "y": e.Position.Y, "buttons": int(e.Buttons), "text": e.Text}
+		if e.Kind == desktop.Scroll {
+			out["unit"] = int(e.ScrollUnit)
+			out["dx"] = int(e.ScrollX)
+			out["dy"] = int(e.ScrollY)
+			out["end"] = e.ScrollEnd
+			out["frameWidth"] = e.FrameSize.X
+			out["frameHeight"] = e.FrameSize.Y
+		}
 		if n, ok := h.s.(*nativeBrowserSession); ok && len(n.inputPNG) > 0 {
 			out["png"] = jsBytes(n.inputPNG)
 		}

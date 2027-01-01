@@ -64,12 +64,12 @@ const wasmClientExports = [
   "abiVersion", "sessionVersion", "onChange", "createClient", "createClientWithOptions", "createClientWithPassword",
   "createNativeClient", "createNativeVideoClient", "createNativeVideoClientWithCodecs", "createNativeHybridClientWithCodecs",
   "createNativeRegionClientWithCodecs", "createNativeExtendedClient", "createNativeLaneClient", "createNativeHybridClient",
-  "createNativeRegionClient", "nativeLaneState", "feedNativeLane", "drainNativeLane", "endNativeLane", "desktopCapabilities", "nextVisual",
-  "listDisplays", "displayModes", "setDisplayMode", "switchDisplay", "resizeDesktop", "setOutputSize", "setPictureLatency", "setColorDepth",
+  "createNativeRegionClient", "nativeLaneState", "feedNativeLane", "drainNativeLane", "endNativeLane", "desktopCapabilities", "nextVisual", "reportNativePresentation",
+  "listDisplays", "displayModes", "setDisplayMode", "switchDisplay", "resizeDesktop", "setOutputSize", "setPictureLatency", "setColorDepth", "setVisualPaused",
   "takeOperationError", "nativeExtensionFeatures", "beginNativeExtension", "takeNativeExtension", "sendPhysicalKey", "typeText",
-  "nativeDigitizer", "sendTouchFrame", "sendPenEvent", "sendClipboardContent", "nativeClipboardSnapshot", "cursorInfo", "copyCursorSnapshot",
+  "nativeDigitizer", "sendTouchFrame", "sendPenEvent", "sendClipboardContent", "setClipboardContent", "nativeClipboardSnapshot", "cursorInfo", "copyCursorSnapshot",
   "clipboardSnapshot", "close", "endInput", "status", "feed", "drain", "frameInfo", "copyFrame", "copyFrameSnapshot", "copyFrameDelta",
-  "sendKey", "sendPointer", "sendClipboard",
+  "sendKey", "sendPointer", "sendClipboard", "sendScroll",
 ];
 // 只有同一设备、几何和按键状态下的连续移动可以相互替代。
 function digitizerMoveKey({ frame, pen, kind, id, phase, width, height, eraser, barrel, buttons }) {
@@ -170,6 +170,15 @@ export class WebSocketTransport {
   }
   onData(handler) { this.#read = handler; }
   onClose(handler) { this.#close = handler; if (this.#closed) handler(this.#reason); }
+  // 结束小图的独立连接，不通知主流断开。
+  closePreview() {
+    const socket = this.#sockets.get("preview");
+    if (!socket) return;
+    this.#sockets.delete("preview");
+    this.#pending.delete("preview");
+    socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null;
+    socket.close();
+  }
   close(reason) {
     if (this.#closed) return;
     this.#closed = true; this.#reason = reason;
@@ -658,7 +667,7 @@ export class DesktopViewer extends EventTarget {
       }
       if (!run.id) throw new DesktopError("wasm-session-failed", "WASM session initialization failed");
       this.#beginSampling(run);
-      const socket = run.socket = transport ? this.#rfbSocket(transport) : socketFactory(endpointURL.href);
+      const socket = run.socket = transport ? this.#controlSocket(transport, protocol) : socketFactory(endpointURL.href);
       socket.binaryType = "arraybuffer";
       this.#phase("connecting");
       if (this.#run !== run) throw abortError();
@@ -693,17 +702,23 @@ export class DesktopViewer extends EventTarget {
       throw error;
     }
   }
-  #rfbSocket(transport) {
-    if (transport.lanes.length !== 1 || transport.lanes[0] !== "control") throw new DesktopError("invalid-argument", "RFB requires a single control lane");
+  #controlSocket(transport, protocol) {
+    const native = protocol === "native";
+    if (!transport.lanes.includes("control") || transport.lanes.some(lane => lane !== "control" && !(native && lane === "preview")))
+      throw new DesktopError("invalid-argument", "A single reliable control lane is required");
+    if (native) transport.closePreview?.();
     const socket = { readyState: 1, bufferedAmount: 0,
       send: data => transport.send("control", data.slice()), close: () => transport.close() };
     transport.onData((lane, data) => {
       if (lane === "control") socket.onmessage?.({ data: data.slice().buffer });
     });
-    transport.onClose(reason => queueMicrotask(() => {
-      socket.readyState = 3;
-      if (reason) socket.onerror?.(desktopError(reason, "transport-failed")); else socket.onclose?.();
-    }));
+    transport.onClose((reason, lane) => {
+      if (lane === "preview") return;
+      queueMicrotask(() => {
+        socket.readyState = 3;
+        if (reason) socket.onerror?.(desktopError(reason, "transport-failed")); else socket.onclose?.();
+      });
+    });
     return socket;
   }
 
@@ -905,6 +920,9 @@ export class DesktopViewer extends EventTarget {
         try { run.transport.send(event.lane, event.data); this.#stats.sentBytes += event.data.length; }
         catch (error) { this.#fail(run, error); }
         break;
+      case "preview-closed": run.transport?.closePreview?.(); break;
+      case "visual-confirmed": this.#emit("visualconfirmed", { resumeID: event.resumeID }); break;
+      case "first-visual": this.#emit("firstvisual", { receivedAt: event.receivedAt - performance.timeOrigin }); break;
       case "traffic": {
         this.#stats.receivedBytes = event.receivedBytes;
         this.#stats.sentBytes = event.sentBytes;
@@ -982,7 +1000,7 @@ export class DesktopViewer extends EventTarget {
           } else this.#ctx.putImageData(new ImageData(new Uint8ClampedArray(pixels.buffer, pixels.byteOffset, pixels.byteLength), width, height), x, y);
         }
         Object.assign(this.#stats, { encoding, videoMode });
-        this.#completeFrame(width, height, sequence, event.pixelBytes ?? 0, event.rectCount ?? tiles.length, full);
+        this.#completeFrame(width, height, sequence, event.pixelBytes ?? 0, event.rectCount ?? tiles.length, full, event.resumeID);
         if (tiles) this.#post(run, { kind: "frame-drawn", sequence });
         this.#emitStats();
         break;
@@ -1010,14 +1028,25 @@ export class DesktopViewer extends EventTarget {
   }
 
   get capabilities() { return this.#run?.capabilities ?? 0; }
+  get scrollCapabilities() {
+    return Number(hasFeature(this.capabilities,2**44)) | (Number(hasFeature(this.capabilities,2**45)) << 1);
+  }
+  sendScroll(x,y,unit,dx,dy,end=false) {
+    const {width,height}=this.#stats;
+    if (!this.#input || !width || !height || !(unit===1||unit===2) || !(this.scrollCapabilities & unit)
+      || !Number.isFinite(x) || !Number.isFinite(y) || !integer(dx,-32767,32767) || !integer(dy,-32767,32767)
+      || (!dx&&!dy&&!end) || (end && unit!==1)) return false;
+    x=Math.min(width-1,Math.max(0,Math.round(x)));y=Math.min(height-1,Math.max(0,Math.round(y)));
+    return this.#sendInput("sendScroll",x,y,unit,dx,dy,width,height,!!end);
+  }
   // 解析原生协商项；保留原始位掩码以便使用后续协议能力。
   getCapabilities() {
     // 1. 用数值位移读取超过 32 位的标记。
     const bits = this.capabilities;
     const fields = { input: 1, physicalKeys: 2, textInput: 3, clipboard: 4, cursor: 5, displays: 6, displayManagement: 7,
       h264: 21, h265: 22, av1: 23, vp8: 24, vp9: 25, files: 26, semantic: 27, semanticActions: 28,
-      virtualOutputs: 29, virtualOutputManagement: 30, jpeg: 31, resize: 32, picture: 36, preview: 37,
-      outputSize: 39, pictureLatency: 40, colorDepth: 41, touch: 48, pen: 49 };
+      virtualOutputs: 29, virtualOutputManagement: 30, jpeg: 31, resize: 32, picture: 36, preview: 46, visualPause: 47,
+      outputSize: 39, pictureLatency: 40, colorDepth: 41, scrollPixels:44,scrollWheel120:45,touch: 48, pen: 49 };
     return { bits, ...Object.fromEntries(Object.entries(fields).map(([name, bit]) => [name, hasFeature(bits, 2 ** bit)])) };
   }
   getExtensionFeatures() { return this.#run?.extensionFeatures ?? 0; }
@@ -1060,6 +1089,7 @@ export class DesktopViewer extends EventTarget {
   setDisplayMode(id, modeID) { this.#cancelWorkerTouches(); return this.#request("setDisplayMode", id, modeID); }
   resizeDesktop(width, height) { this.#cancelWorkerTouches(); return this.#request("resizeDesktop", width, height); }
   setOutputSize(percent, maxWidth = 0, maxHeight = 0) { return this.#request("setOutputSize", percent, maxWidth, maxHeight); }
+  setVisualPaused(paused) { return this.#request("setVisualPaused", paused); }
   setPictureLatency(milliseconds) { return this.#request("setPictureLatency", milliseconds); }
   setColorDepth(depth) {
     if (![32, 16, 8, 4].includes(depth)) return Promise.reject(new DesktopError("invalid-argument", "Invalid color depth"));
@@ -1186,9 +1216,18 @@ export class DesktopViewer extends EventTarget {
       }
       if (run.ready) {
         let consumed = 0;
-        for (; consumed < 128 && run.pendingInputs.length; consumed++) {
-          const [method, args, record] = run.pendingInputs[0];
+        for (; consumed < 128 && !run.clipboardPending && run.pendingInputs.length; consumed++) {
+          const [method, args, record, , clipboard] = run.pendingInputs[0];
           if (!method) break; // pending digitizer geometry; keep pumping transport
+          if (clipboard) {
+            run.pendingInputs.shift();
+            run.clipboardPending = clipboard;
+            Promise.resolve(a[method](id, ...args)).then(clipboard.resolve, error => clipboard.reject(desktopError(error))).finally(() => {
+              run.clipboardPending = null;
+              this.#schedule(run);
+            });
+            break;
+          }
           const result = a[method](id, ...args);
           if (result === -3) break;
           run.pendingInputs.shift();
@@ -1241,13 +1280,13 @@ export class DesktopViewer extends EventTarget {
     run.cursorID = -1;
     return true;
   }
-  #completeFrame(width, height, sequence, bytes, rects, full) {
+  #completeFrame(width, height, sequence, bytes, rects, full, resumeID = 0) {
     this.#stats.frames = (this.#stats.frames ?? 0) + 1;
     this.#stats.pixelBytes += bytes;
     this.#stats.pixelRects += rects;
     this.#stats.fullFrames += full ? 1 : 0;
     Object.assign(this.#stats, { width, height, sequence });
-    this.#emit("frame", { width, height, sequence });
+    this.#emit("frame", { width, height, sequence, resumeID });
   }
   #renderFrame(run) {
     const a = run.api, id = run.id, info = a.frameInfo(id);
@@ -1364,7 +1403,7 @@ export class DesktopViewer extends EventTarget {
       return true;
     }
     try {
-      const result = run.pendingInputs.length ? -3 : run.api[method](run.id, ...args);
+      const result = run.pendingInputs.length || run.clipboardPending ? -3 : run.api[method](run.id, ...args);
       if (result === -3) {
         const queue = run.pendingInputs;
         if (moveKey) {
@@ -1473,7 +1512,7 @@ export class DesktopViewer extends EventTarget {
     if (!this.#bindPointer) return;
     bindCanvasInput({ canvas: this.#canvas, signal: this.#canvasListeners.signal, keys: this.#keys, pointer: this.#capturePointer,
       canInput: () => this.#input, focused: () => this.#focused(), sendKey: (key, down) => this.#sendKey(key, down),
-      sendPointer: (x, y, mask) => this.#sendPointer(x, y, mask), nativePointer: (event, phase) => this.#nativePointer(event, phase),
+      sendPointer: (x, y, mask) => this.#sendPointer(x, y, mask), sendScroll: (x,y,unit,dx,dy,end) => this.sendScroll(x,y,unit,dx,dy,end), scrollCapabilities: () => this.scrollCapabilities, nativePointer: (event, phase) => this.#nativePointer(event, phase),
       position: event => this.#position(event), releaseInputs: () => this.#releaseInputs(),
       buttonMask: () => this.#lastPosition.mask, digitizer: () => this.#run?.digitizer,
       fail: message => { if (this.#run) this.#fail(this.#run, message); }, bindPointer: true });
@@ -1535,6 +1574,24 @@ export class DesktopViewer extends EventTarget {
     if (run.protocol !== "native") return !png?.length && this.sendClipboard(text);
     return this.#sendInput("sendClipboardContent", text, png ?? new Uint8Array());
   }
+  /** Resolve only when the Native Session peer accepts the clipboard. */
+  setClipboardContent({ text = "", png = null }) {
+    const run = this.#run;
+    if (!run?.ready || !run.clipboard || typeof text !== "string" || (png !== null && !(png instanceof Uint8Array))) {
+      return Promise.reject(new DesktopError("clipboard-unavailable", "Clipboard is unavailable or invalid"));
+    }
+    if (run.protocol !== "native") return Promise.reject(new DesktopError("unsupported", "This operation requires a Native Session"));
+    const args = [text, png ?? new Uint8Array()];
+    if (run.worker) return this.#workerRequest(run, { kind: "input", method: "setClipboardContent", args });
+    return new Promise((resolve, reject) => {
+      if (run.pendingInputs.length >= maxPendingInput) {
+        reject(new DesktopError("input-rejected", "Input queue exceeded its limit"));
+        return;
+      }
+      run.pendingInputs.push(["setClipboardContent", args, undefined, undefined, { resolve, reject }]);
+      this.#schedule(run);
+    });
+  }
   /** PNG of the last decoded framebuffer (cursor overlay excluded). */
   async capturePNG() {
     if (this.#destroyed) throw new DesktopError("closed", "Viewer has been destroyed");
@@ -1569,7 +1626,11 @@ export class DesktopViewer extends EventTarget {
       if (this.#worker === run.worker && run.started) this.#post(run, { kind: "closeSession" });
       if (!this.#offscreenPreview) this.#preview?.getContext("2d")?.clearRect(0, 0, this.#preview.width, this.#preview.height);
     }
-    if (!run.worker && !run.socket) run.transport?.close();
+    if (!run.worker) {
+      run.clipboardPending?.reject(abortError());
+      for (const [, , , , clipboard] of run.pendingInputs) clipboard?.reject(abortError());
+      if (!run.socket) run.transport?.close();
+    }
     if (run.socket) {
       run.socket.onopen = run.socket.onmessage = run.socket.onerror = run.socket.onclose = null;
       try { run.socket.close(); } catch { /* already closed */ }

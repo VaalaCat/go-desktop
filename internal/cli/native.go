@@ -30,7 +30,7 @@ type nativeOptions struct {
 	portalRestorePath                              string
 	input, virtual, managedVirtual                 bool
 	clipboard, temporaryTextKeymap                 bool
-	resize, nativeSurfaces                         bool
+	resize, nativeSurfaces, cpuCapture             bool
 	manageVirtual                                  bool
 	dmabufNode                                     string
 	independentCursor, trustDamage, coalesceDamage bool
@@ -55,7 +55,7 @@ func (c *command) listNative(ctx context.Context, args []string) error {
 	input := fs.Bool("allow-input", false, "probe Accessibility permission without injecting")
 	clipboard := fs.Bool("allow-clipboard", false, "probe explicitly authorized clipboard capability")
 	backend := fs.String("backend", "auto", "native provider (Linux: x11, wayland, portal; macOS: darwin, darwin-surface; auto default)")
-	independentCursor := fs.Bool("independent-cursor", false, "opt-in separate native cursor (Windows uses explicit GDI path)")
+	independentCursor := fs.Bool("independent-cursor", false, "opt-in separate native cursor metadata")
 	trustDamage := fs.Bool("trust-damage", false, "X11 only: skip safety refresh when XDamage/XFixes available")
 	dmabufNode := fs.String("dmabuf-render-node", "", "explicit Linux wlroots native capture render node")
 	nativeSurfaces := fs.Bool("native-surfaces", false, "probe native surface capture")
@@ -117,10 +117,12 @@ func (c *command) serveNativeStdio(parent context.Context, args []string) (retEr
 	outputHeight := fs.Int("output-height", 0, "fixed per-view output height (with output-width)")
 	allowJPEG := fs.Bool("allow-jpeg", false, "RFB: allow negotiated Tight JPEG for dynamic high-color updates; default exact")
 	proto := fs.String("protocol", "rfb", "rfb (VNC compatibility) or session (go-desktop peer; stdio only)")
+	cpuCapture := fs.Bool("cpu-capture", false, "Session auto: use CPU capture and encoder input rather than prefer native surfaces")
 	videoMode := fs.String("video", "off", "off, auto (Session stdio), h264, adaptive, region, native, native-adaptive, native-region, multi, native-multi, multi-adaptive, native-multi-adaptive (Session)")
 	bitrate := fs.Int("bitrate", 4000000, "video bits/s")
 	codecs := fs.String("codecs", "", "ordered Session video codecs (default h264,h265,av1)")
-	pictureLatency := fs.Duration("picture-latency", 0, "Session auto: opt into earlier lossy JPEG under sustained congestion (e.g. 120ms; 0 disables)")
+	minOutputScale := fs.Int("min-output-scale", 50, "Session auto: minimum percentage of live viewport (100 disables automatic resolution adaptation)")
+	pictureLatency := fs.Duration("picture-latency", 0, "Session auto: automatic when omitted; explicit duration favors latency (e.g. 120ms); explicit 0 disables latency objective")
 	videoNode := fs.String("video-render-node", "", "explicit Linux hardware codec render node")
 	resize := fs.Bool("allow-resize", false, "explicitly allow existing screen mode changes")
 	manageVirtual := fs.Bool("allow-virtual-output-management", false, "authorize existing driver virtual target enable/disable (Session only)")
@@ -142,12 +144,18 @@ func (c *command) serveNativeStdio(parent context.Context, args []string) (retEr
 	clipboard := fs.Bool("allow-clipboard", false, "allow trusted peer clipboard synchronization")
 	restorePath := fs.String("portal-restore-token-path", "", "persist Portal consent in a private token file (stdio only)")
 	backend := fs.String("backend", "auto", "native provider (Linux: x11, wayland, portal; macOS: darwin, darwin-surface; auto default)")
-	independentCursor := fs.Bool("independent-cursor", false, "opt-in separate native cursor (Windows uses explicit GDI path)")
+	independentCursor := fs.Bool("independent-cursor", false, "opt-in separate native cursor metadata")
 	trustDamage := fs.Bool("trust-damage", false, "X11 only: skip safety refresh when XDamage/XFixes available")
 	coalesceDamage := fs.Bool("coalesce-damage", false, "X11 only: opt into <=1ms aggregation after expensive native readbacks")
 	if e := cliconfig.Parse(fs, args); e != nil {
 		return e
 	}
+	// Visit includes command flags, environment and JSON resolved by
+	// cliconfig; preserve explicit off/zero at every configuration level.
+	if *proto == "session" && !flagWasSet(fs, "video") {
+		*videoMode = "auto"
+	}
+
 	outputSize := image.Pt(*outputWidth, *outputHeight)
 	if outputSize != (image.Point{}) {
 		if _, e := frame.NewViewport(outputSize, outputSize); e != nil {
@@ -195,6 +203,12 @@ func (c *command) serveNativeStdio(parent context.Context, args []string) (retEr
 	if *proto == "session" && (*httpAddr != "" || *encoding != "auto" || auth.hasCredentials()) {
 		return fmt.Errorf("session CLI only runs on caller-owned stdio; RFB encoding/listener options are inapplicable")
 	}
+	if *cpuCapture && (*proto != "session" || *videoMode != "auto") {
+		return fmt.Errorf("cpu-capture requires Session video auto")
+	}
+	if *minOutputScale < 1 || *minOutputScale > 100 || flagWasSet(fs, "min-output-scale") && (*proto != "session" || *videoMode != "auto") {
+		return fmt.Errorf("min-output-scale requires Session video auto and a percentage in 1..100")
+	}
 	if err := validatePictureLatency(*proto, *videoMode, *pictureLatency); err != nil {
 		return err
 	}
@@ -231,8 +245,13 @@ func (c *command) serveNativeStdio(parent context.Context, args []string) (retEr
 		if err := configureSessionVideo(ctx, &scfg, c.video, c.log, *videoMode, *codecs, selectedVideoNode(*videoNode, *dmabufNode, *videoMode), *fps, *bitrate); err != nil {
 			return err
 		}
-		if *pictureLatency > 0 {
+		if *videoMode == "auto" {
+			scfg.Pacing.MinOutputScale = *minOutputScale
+			scfg.DisableNativePreference = *cpuCapture
+		}
+		if *videoMode == "auto" && flagWasSet(fs, "picture-latency") {
 			scfg.Pacing.TargetPictureLatency = *pictureLatency
+			scfg.Pacing.DisablePictureLatency = *pictureLatency == 0
 		}
 	} else {
 		cfg = rfb.ServerConfig{AllowJPEG: *allowJPEG, JPEGQuality: *jpegQuality, ReadOnly: !*input, AllowClipboard: *clipboard, AllowResize: *resize, AllowTypeText: *input, Name: "go-desktop native desktop"}
@@ -247,7 +266,7 @@ func (c *command) serveNativeStdio(parent context.Context, args []string) (retEr
 		}
 	}
 	nativeRequested := *videoMode == "native-multi" || *videoMode == "native-multi-adaptive" || *videoMode == "native" || *videoMode == "native-adaptive" || *videoMode == "native-region" || *dmabufNode != ""
-	p, e := nativeProvider(ctx, nativeOptions{fps: *fps, optionalRights: optionalRights, portalRestorePath: *restorePath, virtual: *virtual || *managedVirtual, managedVirtual: *managedVirtual, displayID: *display, input: *input, temporaryTextKeymap: *temporaryTextKeymap, clipboard: *clipboard, resize: *resize, manageVirtual: *manageVirtual, nativeSurfaces: nativeRequested, dmabufNode: *dmabufNode, backend: *backend, independentCursor: *independentCursor, trustDamage: *trustDamage, coalesceDamage: *coalesceDamage, name: *name, serial: uint32(*serial), requireDXGI: *dxgi, showCursor: *cursor})
+	p, e := nativeProvider(ctx, nativeOptions{fps: *fps, optionalRights: optionalRights, portalRestorePath: *restorePath, virtual: *virtual || *managedVirtual, managedVirtual: *managedVirtual, displayID: *display, input: *input, temporaryTextKeymap: *temporaryTextKeymap, clipboard: *clipboard, resize: *resize, manageVirtual: *manageVirtual, nativeSurfaces: nativeRequested, cpuCapture: *cpuCapture, dmabufNode: *dmabufNode, backend: *backend, independentCursor: *independentCursor, trustDamage: *trustDamage, coalesceDamage: *coalesceDamage, name: *name, serial: uint32(*serial), requireDXGI: *dxgi, showCursor: *cursor})
 	if e != nil {
 		return e
 	}

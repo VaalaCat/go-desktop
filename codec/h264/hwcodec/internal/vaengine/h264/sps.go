@@ -229,7 +229,9 @@ func hasChromaInfo(profileIDC uint8) bool {
 
 // ParseSPS parses a sequence parameter set NAL unit (including the NAL
 // header byte).
-func ParseSPS(nal []byte) (*SPS, error) {
+func ParseSPS(nal []byte) (*SPS, error) { return parseSPS(nal, nil) }
+
+func parseSPS(nal []byte, rewriteAt *int) (*SPS, error) {
 	if _, typ, ok := NALHeader(nal); !ok || typ != NALSPS {
 		return nil, syntaxErr("not an SPS NAL unit")
 	}
@@ -391,15 +393,19 @@ func ParseSPS(nal []byte) (*SPS, error) {
 			return nil, syntaxErr("frame cropping (%d, %d, %d, %d) leaves no picture", s.CropLeft, s.CropRight, s.CropTop, s.CropBottom)
 		}
 	}
+	vuiAt := r.Pos()
 	if s.VUIPresent, err = r.ReadFlag(); err != nil {
 		return nil, err
 	}
 	if s.VUIPresent {
 		// VUI only carries display hints; a truncated VUI (seen in the
 		// wild) must not reject the stream.
-		if err := parseVUI(r, &s.VUI); err != nil && !errors.Is(err, bitstream.ErrEOF) {
+		if err := parseVUI(r, &s.VUI, rewriteAt); err != nil && (rewriteAt != nil || !errors.Is(err, bitstream.ErrEOF)) {
 			return nil, err
 		}
+	}
+	if rewriteAt != nil && !s.VUIPresent {
+		*rewriteAt = vuiAt
 	}
 	return s, nil
 }
@@ -439,7 +445,7 @@ func parseHRD(r *bitstream.Reader, h *HRD) error {
 	return nil
 }
 
-func parseVUI(r *bitstream.Reader, v *VUI) error {
+func parseVUI(r *bitstream.Reader, v *VUI, rewriteAt *int) error {
 	var err error
 	if v.AspectRatioInfoPresent, err = r.ReadFlag(); err != nil {
 		return err
@@ -546,6 +552,9 @@ func parseVUI(r *bitstream.Reader, v *VUI) error {
 	}
 	if v.PicStructPresent, err = r.ReadFlag(); err != nil {
 		return err
+	}
+	if rewriteAt != nil {
+		*rewriteAt = r.Pos()
 	}
 	if v.BitstreamRestriction, err = r.ReadFlag(); err != nil {
 		return err

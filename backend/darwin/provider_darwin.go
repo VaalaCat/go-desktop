@@ -39,9 +39,12 @@ type Options struct {
 	CPUFromNativeSurface bool
 	// NativeSurfaces keeps one IOSurface capture and enables explicit SurfaceSnapshot; CPU snapshots are on demand.
 	NativeSurfaces bool
-	FPS            float64
-	MaxPixels      int
-	StartupTimeout time.Duration
+	// PreferNativeSurfaces tries an IOSurface capture and falls back to
+	// direct ScreenCaptureKit CPU frames if the native path cannot open.
+	PreferNativeSurfaces bool
+	FPS                  float64
+	MaxPixels            int
+	StartupTimeout       time.Duration
 	// Both capabilities are explicit opt-ins. No automatic permission request
 	// or fallback to a physical screen takes place.
 	AllowInput          bool
@@ -294,49 +297,36 @@ func (p *Provider) Open(ctx context.Context, spec desktop.Spec) (result desktop.
 	}
 	config := nativecapture.Options{FPS: p.opt.FPS, MaxPixels: p.opt.MaxPixels, StartupTimeout: p.opt.StartupTimeout, ShowsCursor: !p.opt.IndependentCursor, TrustNativeDirtyRects: p.opt.TrustNativeDirtyRects}
 	var stream nativecapture.CPUStream
-	if p.opt.NativeSurfaces {
-		// Single capture session: the same selected display backs both the
-		// native texture lease and normal authorized input/clipboard controller.
-		if p.opt.CPUFromNativeSurface {
+	var nativeActive bool
+	var nativeErr error
+	if p.opt.NativeSurfaces || p.opt.PreferNativeSurfaces && !p.opt.CPUFromNativeSurface {
+		if p.opt.NativeSurfaces && p.opt.CPUFromNativeSurface {
 			nativeCursor.Close()
 			return nil, fmt.Errorf("darwin: native surface capture is incompatible with the CPU-only surface worker")
 		}
-		source, err := nativecapture.NewProvider(config).Open(ctx, desktop.Spec{DisplayID: strconv.FormatUint(uint64(d.ID), 10)})
-		if err != nil {
-			e = err
-		} else {
-			var ok bool
-			stream, ok = source.(nativecapture.CPUStream)
-			if !ok {
-				source.Close()
-				e = fmt.Errorf("darwin: native capture has no CPU repair interface")
-			} else if surface, ok := source.(frame.SurfaceSource); !ok {
-				source.Close()
-				e = frame.ErrSurfaceUnavailable
-			} else {
-				f, _, err := surface.SnapshotSurface(ctx)
-				if err == nil {
-					desc, de := f.Surface.Desc()
-					err = de
-					if err == nil && desc.Size != image.Pt(w, h) {
-						err = fmt.Errorf("darwin: selected display texture changed dimensions")
-					}
-				}
-				f.Close()
-				if err != nil {
-					source.Close()
-					e = err
-				}
-			}
+		attempt, stopAttempt := ctx, func() {}
+		if !p.opt.NativeSurfaces {
+			attempt, stopAttempt = context.WithTimeout(ctx, min(3*time.Second, p.opt.StartupTimeout/3))
 		}
-	} else {
+		stream, nativeErr = p.openNativeSurface(attempt, d.ID, image.Pt(w, h), config)
+		stopAttempt()
+		nativeActive = nativeErr == nil
+		if nativeErr != nil && (p.opt.NativeSurfaces || ctx.Err() != nil) {
+			nativeCursor.Close()
+			return nil, nativeErr
+		}
+	}
+	if !nativeActive {
 		stream, e = openCPU(ctx, d.ID, image.Pt(w, h), config)
+		if e != nil {
+			e = errors.Join(nativeErr, e)
+		}
 	}
 	if e != nil {
 		nativeCursor.Close()
 		return nil, e
 	}
-	base := &captured{cursor: nativeCursor, stream: stream, nativeSurfaces: p.opt.NativeSurfaces, virtual: v, virtualSerial: serial, provider: p}
+	base := &captured{cursor: nativeCursor, stream: stream, nativeSurfaces: nativeActive, virtual: v, virtualSerial: serial, provider: p}
 	// Transfer virtual ownership only once the first CPU snapshot is usable.
 	success = true
 	if p.opt.AllowClipboard {
@@ -369,6 +359,40 @@ func closeVirtual(v *vd.Display) error {
 		return fmt.Errorf("darwin: virtual display still present; exit creator process (mode changes may pin it): %w", e)
 	}
 	return nil
+}
+
+func (p *Provider) openNativeSurface(ctx context.Context, id uint32, size image.Point, config nativecapture.Options) (nativecapture.CPUStream, error) {
+	source, err := nativecapture.NewProvider(config).Open(ctx, desktop.Spec{DisplayID: strconv.FormatUint(uint64(id), 10)})
+	if err != nil {
+		return nil, err
+	}
+	stream, ok := source.(nativecapture.CPUStream)
+	if !ok {
+		source.Close()
+		return nil, fmt.Errorf("darwin: native capture has no CPU repair interface")
+	}
+	surface, ok := source.(frame.SurfaceSource)
+	if !ok {
+		source.Close()
+		return nil, frame.ErrSurfaceUnavailable
+	}
+	f, _, err := surface.SnapshotSurface(ctx)
+	if err == nil {
+		desc, de := f.Surface.Desc()
+		err = de
+		if err == nil && desc.Size != size {
+			err = fmt.Errorf("darwin: selected display texture changed dimensions")
+		}
+	}
+	f.Close()
+	if err == nil && !p.opt.NativeSurfaces {
+		_, _, err = desktop.ReadPixels(ctx, source)
+	}
+	if err != nil {
+		source.Close()
+		return nil, err
+	}
+	return stream, nil
 }
 
 type captured struct {
@@ -423,7 +447,7 @@ func (d *controlled) Input(ctx context.Context, e desktop.Event) error {
 		}
 		return d.SetClipboard(ctx, desktop.ClipboardContent{Text: e.Text})
 	}
-	if e.Kind == desktop.Key || e.Kind == desktop.Pointer {
+	if e.Kind == desktop.Key || e.Kind == desktop.Pointer || e.Kind == desktop.Scroll {
 		if err := d.validateInput(ctx); err != nil {
 			return err
 		}
@@ -475,4 +499,8 @@ func (d *controlled) validateInput(ctx context.Context) error {
 		return errors.Join(e, d.controller.ResetInput(ctx))
 	}
 	return nil
+}
+
+func (d *controlled) ScrollCapabilities() desktop.ScrollUnit {
+	return d.controller.ScrollCapabilities()
 }

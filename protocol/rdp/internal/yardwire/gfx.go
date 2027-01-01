@@ -13,7 +13,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/VaalaCat/go-desktop/frame"
 	"github.com/VaalaCat/go-desktop/internal/rectplan"
+	"github.com/VaalaCat/go-desktop/internal/visual"
 )
 
 // This file implements the server side of the Graphics Pipeline
@@ -69,14 +71,6 @@ const (
 	gfxSuspendAck = 0xFFFFFFFF
 )
 
-// gfxMaxInFlight is the number of frames the server may send ahead of
-// the client's acknowledgements. This bounds latency on slow links.
-const gfxMaxInFlight = 3
-
-// gfxAckTimeout bounds how long the server waits for acknowledgements
-// before sending anyway, in case a client stops acknowledging.
-const gfxAckTimeout = 3 * time.Second
-
 type gfxHandler struct {
 	c  *conn
 	ch *dvChannel
@@ -84,22 +78,18 @@ type gfxHandler struct {
 	sendMu sync.Mutex
 	zgfx   *zgfxCompressor // RDP 8.0 bulk compression; nil if disabled
 
-	mu         sync.Mutex
-	avcMode    uint16
-	noBulk     bool
-	capsDone   bool   // caps confirmed; surfaces may be created
-	version    uint32 // confirmed capability version
-	surfaceW   int    // size of the current surface; 0 if none
-	surfaceH   int
-	gen        int // incremented when a new surface is created
-	nextFrame  uint32
-	lastAcked  uint32 // frame ID most recently acknowledged
-	sentAny    bool
-	suspendAck bool // client asked not to wait for acknowledgements
-	lastAckAt  time.Time
+	mu        sync.Mutex
+	avcMode   uint16
+	noBulk    bool
+	capsDone  bool   // caps confirmed; surfaces may be created
+	version   uint32 // confirmed capability version
+	surfaceW  int    // size of the current surface; 0 if none
+	surfaceH  int
+	gen       int // incremented when a new surface is created
+	nextFrame uint32
+	flow      gfxFlow // guarded by mu
 
 	// Statistics, logged periodically when verbose.
-	sentAt     map[uint32]time.Time // send time of unacknowledged frames
 	stFrames   int
 	stBytes    int
 	stEncode   time.Duration
@@ -348,26 +338,23 @@ func (g *gfxHandler) handlePDU(cmd uint16, body []byte) error {
 	case gfxFrameAcknowledge:
 		depth := r.u32()
 		id := r.u32()
+		_ = r.u32() // totalFramesDecoded
+		if r.err != nil {
+			return r.err
+		}
 		g.mu.Lock()
-		g.lastAcked, g.lastAckAt = id, time.Now()
-		if susp := depth == gfxSuspendAck; susp != g.suspendAck {
-			g.suspendAck = susp
-			g.c.vlogf("gfx: client suspend acknowledgements = %v", susp)
+		wasSuspended := g.flow.suspended
+		if age, ok := g.flow.acknowledge(id, depth, time.Now()); ok {
+			g.stRTTSum += age
+			g.stRTTMax = max(g.stRTTMax, age)
+			g.stAcks++
+		}
+		if g.flow.suspended != wasSuspended {
+			g.c.vlogf("gfx: client suspend acknowledgements = %v", g.flow.suspended)
 		}
 		select {
 		case g.c.ackWake <- struct{}{}:
 		default:
-		}
-		if t, ok := g.sentAt[id]; ok {
-			rtt := time.Since(t)
-			g.stRTTSum += rtt
-			g.stRTTMax = max(g.stRTTMax, rtt)
-			g.stAcks++
-			for fid := range g.sentAt {
-				if fid <= id {
-					delete(g.sentAt, fid)
-				}
-			}
 		}
 		g.mu.Unlock()
 	case gfxQoEFrameAck:
@@ -450,11 +437,7 @@ func (g *gfxHandler) resetSurface() {
 func (g *gfxHandler) canSend() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if !g.sentAny || g.suspendAck {
-		return true
-	}
-	inFlight := g.nextFrame - 1 - g.lastAcked
-	return inFlight < gfxMaxInFlight || time.Since(g.lastAckAt) > gfxAckTimeout
+	return g.flow.canSend(time.Now(), g.c.s.FrameInterval)
 }
 
 // rfxThreshold is the planar-encoded size, as a fraction of the raw
@@ -468,6 +451,7 @@ type frameStats struct {
 	planarTiles, rfxTiles int
 	solidTiles            int
 	moves                 int
+	approximate           []image.Rectangle
 }
 
 // sendFrame sends the rectangles rs (64x64-aligned tiles) of f as one
@@ -482,24 +466,23 @@ const (
 	photoProgressive                   // RemoteFX Progressive simple tiles
 )
 
-func (g *gfxHandler) sendFrame(f *Frame, moves []Move, rs []image.Rectangle, alphaPlane bool, photo photoCodec) (frameStats, error) {
+type gfxFrameOptions struct {
+	exact        map[image.Rectangle]bool
+	videoPDU     []byte
+	videoRegions []image.Rectangle
+}
+
+func (g *gfxHandler) sendFrame(f *Frame, moves []Move, rs []image.Rectangle, alphaPlane bool, photo photoCodec, opts gfxFrameOptions) (frameStats, error) {
 	g.mu.Lock()
 	id := g.nextFrame
 	g.nextFrame++
-	if !g.sentAny {
-		g.sentAny, g.lastAckAt = true, time.Now()
-		g.lastAcked = id - 1
-	}
 	g.mu.Unlock()
 
 	start := time.Now()
-	pdus, st := buildGFXFrame(f, moves, rs, alphaPlane, photo, id, true)
+	pdus, st := buildMixedGFXFrame(f, moves, rs, alphaPlane, photo, id, true, opts)
 	enc := time.Since(start)
 	g.mu.Lock()
-	if g.sentAt == nil {
-		g.sentAt = make(map[uint32]time.Time)
-	}
-	g.sentAt[id] = time.Now() // before sending, so a fast ack finds it
+	g.flow.record(id, st.bytes, time.Now()) // before writing; fast ACKs are valid
 	g.stFrames++
 	g.stMoves += st.moves
 	g.stBytes += st.bytes
@@ -511,6 +494,10 @@ func (g *gfxHandler) sendFrame(f *Frame, moves []Move, rs []image.Rectangle, alp
 // buildGFXFrame forms a complete frame before the DVC/ordered bulk writer.
 // allowSolid also permits a same-input benchmark of the former planar path.
 func buildGFXFrame(f *Frame, moves []Move, rs []image.Rectangle, alphaPlane bool, photo photoCodec, id uint32, allowSolid bool) ([]byte, frameStats) {
+	return buildMixedGFXFrame(f, moves, rs, alphaPlane, photo, id, allowSolid, gfxFrameOptions{})
+}
+
+func buildMixedGFXFrame(f *Frame, moves []Move, rs []image.Rectangle, alphaPlane bool, photo photoCodec, id uint32, allowSolid bool, opts gfxFrameOptions) ([]byte, frameStats) {
 	var pdus []byte
 	sw := &writer{}
 	sw.u32(gfxTimestamp(time.Now()))
@@ -541,6 +528,7 @@ func buildGFXFrame(f *Frame, moves []Move, rs []image.Rectangle, alphaPlane bool
 		start := y*f.Stride + x*4
 		return f.Pix[start : start+width*4]
 	}
+	pixels := &frame.Buffer{Pix: f.Pix, Stride: f.Stride, Width: f.Width, Height: f.Height}
 	parallelFor(len(rs), func(i int) {
 		r := rs[i]
 		if allowSolid {
@@ -550,7 +538,7 @@ func buildGFXFrame(f *Frame, moves []Move, rs []image.Rectangle, alphaPlane bool
 			}
 		}
 		pdu := wireToSurfacePlanar(f, r, alphaPlane)
-		if photo != photoPlanar && float64(len(pdu)) > rfxThreshold*float64(r.Dx()*r.Dy()*4) {
+		if photo != photoPlanar && !opts.exact[r] && float64(len(pdu)) > rfxThreshold*float64(r.Dx()*r.Dy()*4) && (opts.exact != nil || visual.Classify(pixels, r) == visual.Continuous) {
 			isPhoto[i] = true
 			if photo == photoRFX {
 				pdu = wireToSurfaceRFX(f, r.Min, r, id)
@@ -582,10 +570,12 @@ func buildGFXFrame(f *Frame, moves []Move, rs []image.Rectangle, alphaPlane bool
 		case !isPhoto[i]:
 			st.planarTiles++
 		case photo == photoProgressive:
+			st.approximate = append(st.approximate, rs[i])
 			progTiles = append(progTiles, rs[i].Min)
 			progRects = append(progRects, rs[i])
 			st.rfxTiles++
 		default:
+			st.approximate = append(st.approximate, rs[i])
 			st.rfxTiles++
 		}
 	}
@@ -600,6 +590,8 @@ func buildGFXFrame(f *Frame, moves []Move, rs []image.Rectangle, alphaPlane bool
 		w.bytes(msg)
 		pdus = append(pdus, gfxPDU(gfxWireToSurface2, w.b)...)
 	}
+	pdus = append(pdus, opts.videoPDU...)
+	st.approximate = append(st.approximate, opts.videoRegions...)
 	ew := &writer{}
 	ew.u32(id)
 	pdus = append(pdus, gfxPDU(gfxEndFrame, ew.b)...)

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/VaalaCat/go-desktop/codec/h264"
+	"github.com/VaalaCat/go-desktop/codec/lossless"
 	"github.com/VaalaCat/go-desktop/desktop"
 	"github.com/VaalaCat/go-desktop/frame"
 	safeclip "github.com/VaalaCat/go-desktop/protocol/rdp/cliprdr"
@@ -77,6 +78,10 @@ type ServerConfig struct {
 	// PreferAVC444V2 selects 10.1's explicit YUV444v2 capability when
 	// offered. Otherwise negotiate 10.0 YUV444 (or AVC420 on 8.1).
 	PreferAVC444V2 bool
+	// FullVideo sends all changed pictures as AVC when negotiated.
+	// Normally AVC is used only for changing continuous-image regions;
+	// structured desktop pixels and exact repair remain lossless.
+	FullVideo bool
 	// TextClipboard is opt-in per authorized connection. The host explicitly
 	// chooses source/sink; a nil pair disables clipboard. Pinned Yardparty
 	// uses Unicode text by default; AllowImageClipboard adds PNG/DIB. This never discovers a system clipboard.
@@ -131,6 +136,9 @@ func NewServer(c ServerConfig) (*Server, error) {
 		copyApp := *c.RemoteApp
 		c.RemoteApp = &copyApp
 	}
+	if c.FullVideo && c.AVC420Encoder == nil && c.AVC444Encoder == nil {
+		return nil, fmt.Errorf("rdp: FullVideo requires an AVC encoder")
+	}
 	if c.LosslessGFX && (c.AVC420Encoder != nil || c.AVC444Encoder != nil) {
 		return nil, fmt.Errorf("rdp: LosslessGFX and AVC encoders are mutually exclusive")
 	}
@@ -181,7 +189,7 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 			targetRelease()
 		}
 	}()
-	srv := &wire.Server{Experiment: experiment, AllowImageClipboard: s.cfg.AllowImageClipboard, TLSConfig: s.cfg.TLSConfig, NLA: s.cfg.NLA, RequireNLA: s.cfg.RequireNLA, FrameInterval: s.cfg.FrameInterval, Logf: func(string, ...any) {}, NewSession: func(info *yard.ConnInfo) (yard.Desktop, error) {
+	srv := &wire.Server{Experiment: experiment, FullVideo: s.cfg.FullVideo, AllowImageClipboard: s.cfg.AllowImageClipboard, TLSConfig: s.cfg.TLSConfig, NLA: s.cfg.NLA, RequireNLA: s.cfg.RequireNLA, FrameInterval: s.cfg.FrameInterval, Logf: func(string, ...any) {}, NewSession: func(info *yard.ConnInfo) (yard.Desktop, error) {
 		if e := s.cfg.Authorize(ctx, info); e != nil {
 			return nil, fmt.Errorf("rdp: authorization rejected")
 		}
@@ -323,24 +331,25 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 }
 
 type adapter struct {
-	ctx         context.Context
-	d           desktop.Desktop
-	sink        desktop.InputSink
-	targetCaps  *desktop.TargetInputCapabilities
-	text        desktop.TextSink
-	digitizer   *digitizerAdapter
-	unicodeHigh uint16
-	mu          sync.Mutex
-	held        map[uint32]bool
-	buttons     uint8
-	pos         image.Point
-	err         error
-	last        frame.PixelReader
-	lastSeq     uint64
-	cached      *yard.Frame
-	once        sync.Once
-	controller  *sync.Mutex
-	ownsControl bool
+	ctx            context.Context
+	d              desktop.Desktop
+	sink           desktop.InputSink
+	targetCaps     *desktop.TargetInputCapabilities
+	text           desktop.TextSink
+	digitizer      *digitizerAdapter
+	unicodeHigh    uint16
+	mu             sync.Mutex
+	held           map[uint32]bool
+	buttons        uint8
+	wheelX, wheelY int
+	pos            image.Point
+	err            error
+	last           frame.PixelReader
+	lastSeq        uint64
+	cached         *yard.Frame
+	once           sync.Once
+	controller     *sync.Mutex
+	ownsControl    bool
 }
 
 func (a *adapter) Capture() (*yard.Frame, error) {
@@ -364,6 +373,7 @@ func (a *adapter) Capture() (*yard.Frame, error) {
 	if a.cached != nil && f.Sequence != 0 && f.Sequence == a.lastSeq && a.last != nil && a.last.Bounds() == f.Buffer.Bounds() {
 		a.cached.DirtyValid = true
 		a.cached.Dirty = nil
+		a.cached.Moves = nil
 		return a.cached, nil
 	}
 	// yardparty Desktop.Capture explicitly permits the frame being reused
@@ -382,7 +392,14 @@ func (a *adapter) Capture() (*yard.Frame, error) {
 	}
 	a.cached.DirtyValid = dirtyValid
 	a.cached.Dirty = a.cached.Dirty[:0]
+	a.cached.Moves = a.cached.Moves[:0]
 	if dirtyValid {
+		if vectors := f.Motion.Since(a.lastSeq); len(vectors) > 0 {
+			d := lossless.PlanSourceMotion(a.last, f.Buffer, hints, 256, vectors)
+			for _, m := range frame.OrderInPlaceCopies(d.Copies) {
+				a.cached.Moves = append(a.cached.Moves, yard.Move{Src: m.Source, Dst: m.Destination})
+			}
+		}
 		for _, hint := range hints {
 			r := hint.Intersect(f.Buffer.Bounds())
 			if r.Empty() {
@@ -479,22 +496,37 @@ func (a *adapter) Mouse(ev yard.MouseEvent) {
 	} else {
 		a.buttons &= ^mask
 	}
-	a.send(desktop.Event{Kind: desktop.Pointer, Position: a.pos, Buttons: a.buttons})
+	if !ev.NoMove || mask != 0 || (ev.Wheel == 0 && ev.HWheel == 0) {
+		a.send(desktop.Event{Kind: desktop.Pointer, Position: a.pos, Buttons: a.buttons})
+	}
+	if ev.Wheel == 0 && ev.HWheel == 0 {
+		return
+	}
+	if desktop.ScrollCapabilities(a.sink).Has(desktop.ScrollWheel120) {
+		a.send(desktop.ScrollEvent(a.pos, desktop.ScrollWheel120, int32(ev.HWheel), int32(-ev.Wheel)))
+		return
+	}
+	// Standard discrete fallback accumulates sub-detents independently
+	// instead of turning every small rotation into a full wheel click.
+	a.wheelX += ev.HWheel
+	a.wheelY -= ev.Wheel
 	for _, w := range []struct {
-		v                  int
+		value              *int
 		positive, negative uint8
-	}{{ev.Wheel, 8, 16}, {ev.HWheel, 32, 64}} {
-		if w.v != 0 {
+	}{{&a.wheelX, 64, 32}, {&a.wheelY, 16, 8}} {
+		for i := 0; i < 16 && abs(*w.value) >= 120; i++ {
 			b := w.positive
-			if w.v < 0 {
+			if *w.value < 0 {
 				b = w.negative
+				*w.value += 120
+			} else {
+				*w.value -= 120
 			}
-			for i := 0; i < min(16, max(1, abs(w.v)/120)); i++ {
-				a.send(desktop.Event{Kind: desktop.Pointer, Position: a.pos, Buttons: a.buttons | b})
-				a.send(desktop.Event{Kind: desktop.Pointer, Position: a.pos, Buttons: a.buttons})
-			}
+			a.send(desktop.Event{Kind: desktop.Pointer, Position: a.pos, Buttons: a.buttons | b})
+			a.send(desktop.Event{Kind: desktop.Pointer, Position: a.pos, Buttons: a.buttons})
 		}
 	}
+
 }
 func abs(x int) int {
 	if x < 0 {

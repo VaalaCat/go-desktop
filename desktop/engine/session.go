@@ -47,6 +47,7 @@ type Session struct {
 	snapDamageBase uint64
 	snapDamage     []image.Rectangle
 	snapTrail      []frame.DamageSpan
+	snapMotion     frame.MotionHints
 	snapLastZero   *frame.Buffer
 
 	control              sync.Mutex
@@ -164,7 +165,7 @@ func (s *Session) readSnapshot(ctx context.Context, paired bool) (frame.PixelFra
 			s.mu.Unlock()
 			if sf.Surface != nil {
 				sf.Sequence = last.Sequence
-				sf.DamageBase, sf.Damage, sf.DamageTrail = last.DamageBase, last.Damage, last.DamageTrail
+				sf.DamageBase, sf.Damage, sf.DamageTrail, sf.Motion = last.DamageBase, last.Damage, last.DamageTrail, last.Motion
 			}
 			return last, sf, ch, nil
 		}
@@ -182,6 +183,11 @@ func (s *Session) readSnapshot(ctx context.Context, paired bool) (frame.PixelFra
 			f.DamageBase = 0
 			f.DamageTrail = nil
 		}
+		if s.lastGeneration == g {
+			f.Motion = frame.NewMotionHints(s.sequence-1, f.Motion.Since(s.rawSequence))
+		} else {
+			f.Motion = frame.MotionHints{}
+		}
 		s.rawSequence = f.Sequence
 		f.Sequence = s.sequence
 		s.last = f
@@ -189,7 +195,7 @@ func (s *Session) readSnapshot(ctx context.Context, paired bool) (frame.PixelFra
 		s.mu.Unlock()
 		if sf.Surface != nil {
 			sf.Sequence = f.Sequence
-			sf.DamageBase, sf.Damage, sf.DamageTrail = f.DamageBase, f.Damage, f.DamageTrail
+			sf.DamageBase, sf.Damage, sf.DamageTrail, sf.Motion = f.DamageBase, f.Damage, f.DamageTrail, f.Motion
 		}
 		return f, sf, ch, nil
 	}
@@ -406,6 +412,11 @@ func (v *controlledView) Input(ctx context.Context, e desktop.Event) error {
 
 // mapEvent runs under the engine's current-source lock, before injection.
 func (v *controlledView) inputMapped(ctx context.Context, e desktop.Event, mapEvent func(desktop.Event) (desktop.Event, error)) error {
+	if e.Kind == desktop.Scroll {
+		if err := e.ValidateScroll(); err != nil {
+			return err
+		}
+	}
 	return v.control(ctx, func(d desktop.Desktop) error {
 		if mapEvent != nil {
 			mapped, err := mapEvent(e)
@@ -417,15 +428,23 @@ func (v *controlledView) inputMapped(ctx context.Context, e desktop.Event, mapEv
 		if v.s.spec.Target.Valid() && e.Kind == desktop.Clipboard {
 			return desktop.ErrUnsupportedClipboard
 		}
-		if (e.Kind == desktop.Key || e.Kind == desktop.Pointer) && !v.inputObserved() {
+		if (e.Kind == desktop.Key || e.Kind == desktop.Pointer || e.Kind == desktop.Scroll) && !v.inputObserved() {
 			return desktop.ErrUnsupportedInput
 		}
 		sink, ok := d.(desktop.InputSink)
 		if !ok {
 			return desktop.ErrUnsupportedInput
 		}
-		if e.Kind == desktop.Pointer && v.s.lastGeneration == v.s.generation && v.s.last.Buffer != nil && !e.Position.In(v.s.last.Buffer.Bounds()) {
+		if (e.Kind == desktop.Pointer || e.Kind == desktop.Scroll) && v.s.lastGeneration == v.s.generation && v.s.last.Buffer != nil && !e.Position.In(v.s.last.Buffer.Bounds()) {
 			return desktop.ErrUnsupportedInput
+		}
+		if e.Kind == desktop.Scroll {
+			if err := e.ValidateScroll(); err != nil {
+				return err
+			}
+			if !desktop.ScrollCapabilities(d).Has(e.ScrollUnit) {
+				return desktop.ErrUnsupportedInput
+			}
 		}
 		if err := sink.Input(ctx, e); err != nil {
 			return err
@@ -436,6 +455,10 @@ func (v *controlledView) inputMapped(ctx context.Context, e desktop.Event, mapEv
 				v.held[e.Keysym] = true
 			} else {
 				delete(v.held, e.Keysym)
+			}
+		case desktop.Scroll:
+			if e.ScrollX != 0 || e.ScrollY != 0 {
+				v.pos = e.Position
 			}
 		case desktop.Pointer:
 			v.buttons = e.Buttons
@@ -546,4 +569,13 @@ func (v *view) VisualSnapshot(ctx context.Context) (frame.PixelFrame, frame.Surf
 		v.observe(f.Generation)
 	}
 	return f, sf, ch, e
+}
+
+func (v *controlledView) ScrollCapabilities() desktop.ScrollUnit {
+	v.s.mu.RLock()
+	defer v.s.mu.RUnlock()
+	if v.s.closed || v.s.transition != nil {
+		return 0
+	}
+	return desktop.ScrollCapabilities(v.s.source)
 }

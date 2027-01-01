@@ -3,6 +3,7 @@ package nativecapture
 import (
 	"errors"
 	"image"
+	"sort"
 	"time"
 
 	"github.com/VaalaCat/go-desktop/frame"
@@ -195,4 +196,38 @@ func denseDirtyCoverage(size image.Point, moves []MoveRect, dirty []image.Rectan
 		area += uint64(r.Dx()) * uint64(r.Dy())
 	}
 	return area, true
+}
+
+// dxgiMotionHints only nominates vectors; wire planning still checks the
+// actual pixel reference. Native metadata has already passed damage bounds
+// validation when this is called.
+func dxgiMotionHints(base uint64, moves []MoveRect) frame.MotionHints {
+	type candidate struct {
+		off  image.Point
+		area int64
+	}
+	var cands []candidate
+	index := make(map[image.Point]int)
+	for _, m := range moves {
+		off := m.Source.Sub(m.Destination.Min)
+		if off == (image.Point{}) {
+			continue
+		}
+		area := int64(m.Destination.Dx()) * int64(m.Destination.Dy())
+		if area <= 0 {
+			continue
+		}
+		if i, ok := index[off]; ok {
+			cands[i].area += area
+		} else {
+			index[off] = len(cands)
+			cands = append(cands, candidate{off, area})
+		}
+	}
+	sort.SliceStable(cands, func(i, j int) bool { return cands[i].area > cands[j].area })
+	var v []image.Point
+	for _, c := range cands[:min(4, len(cands))] {
+		v = append(v, c.off)
+	}
+	return frame.NewMotionHints(base, v)
 }

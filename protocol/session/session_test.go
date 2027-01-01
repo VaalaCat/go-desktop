@@ -474,18 +474,20 @@ func TestPictureControlCapabilities(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		pacing, raster bool
+		disablePacing  bool
 		wantLatency    bool
 	}{
-		{"pacing and raster", true, true, true},
-		{"pacing alone", true, false, false},
-		{"raster alone", false, true, false},
+		{"pacing and raster", true, true, false, true},
+		{"pacing alone", true, false, false, false},
+		{"raster default pacing", false, true, false, true},
+		{"raster unpaced", false, true, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
 			// Pass an RFB source directly to Session without a viewport.
 			src := rfb.NewSource(nil)
-			cfg := ServerConfig{TrustedStream: true, AllowJPEG: tc.raster, Hybrid: &AdaptiveVideoPolicy{}}
+			cfg := ServerConfig{TrustedStream: true, AllowJPEG: tc.raster, Hybrid: &AdaptiveVideoPolicy{}, DisablePacing: tc.disablePacing}
 			if tc.pacing {
 				cfg.Pacing = &PacingPolicy{}
 			}

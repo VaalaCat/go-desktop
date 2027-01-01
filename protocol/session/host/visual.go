@@ -17,6 +17,7 @@ type VisualInfo struct {
 	Mode                                        native.VisualMode
 	Width, Height, Stride                       int
 	Sequence                                    uint64
+	DeliveryID                                  uint32
 	Reset                                       bool
 	Bytes                                       int
 	RegionX, RegionY, RegionWidth, RegionHeight int
@@ -30,7 +31,7 @@ type VisualInfo struct {
 
 func visualInfo(v native.VisualUpdate) VisualInfo {
 	sz := v.Size()
-	i := VisualInfo{Mode: v.Mode, Width: sz.X, Height: sz.Y, Sequence: v.Sequence(), Reset: v.Reset}
+	i := VisualInfo{Mode: v.Mode, Width: sz.X, Height: sz.Y, Sequence: v.Sequence(), DeliveryID: v.DeliveryID, Reset: v.Reset}
 	if v.Mode == native.VisualH264 || v.Mode == native.VisualRegion {
 		p := videoInfo(v.Video)
 		i.VideoBytes = p.Bytes
@@ -87,6 +88,7 @@ func (s *Session) VisualInfo() (VisualInfo, bool) {
 	return i, !s.videoOnly && s.status == Ready && i.Mode != native.VisualNone
 }
 func (s *Session) consumeVisualLocked() {
+	s.lastVisualDelivery = s.visual.DeliveryID
 	s.visual = native.VisualUpdate{}
 	select {
 	case s.visualConsumed <- struct{}{}:
@@ -151,4 +153,23 @@ func (s *Session) CopyVisualV3(dst []byte) (VisualInfo, error) {
 	}
 	s.consumeVisualLocked()
 	return i, nil
+}
+
+// ReportPresentation indicates renderer progress for a reliable visual update.
+// Use VisualSubmitted for Canvas draws and VisualPresented only for an actual
+// presentation callback. It is nonblocking and does not grant picture credit.
+func (s *Session) ReportPresentation(id uint32, stage native.VisualStage) error {
+	c, err := s.sessionClient()
+	if err != nil {
+		return err
+	}
+	return c.ReportPresentation(id, stage)
+}
+
+// LastVisualDeliveryID returns the most recently consumed visual token for
+// host ABIs that copy their visual payload into a caller-owned buffer.
+func (s *Session) LastVisualDeliveryID() uint32 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastVisualDelivery
 }

@@ -29,7 +29,7 @@ type options struct {
 	backend                          string
 	fps                              float64
 	input, clipboard, cursor, resize bool
-	native                           bool
+	native, cpuCapture               bool
 	renderNode                       string
 	x11TemporaryTextKeymap           bool
 	manageVirtual                    bool
@@ -126,14 +126,23 @@ func WithBackend(name string) Option { return func(o *options) error { o.backend
 
 // WithNativeSurfaces requests strict native GPU capture. Linux Wayland needs
 // an authorized DRM render node (use WithRenderNode). No CPU fallback.
-func WithNativeSurfaces() Option { return func(o *options) error { o.native = true; return nil } }
+func WithNativeSurfaces() Option {
+	return func(o *options) error { o.native, o.cpuCapture = true, false; return nil }
+}
+
+// WithCPUCapture selects CPU frame capture instead of the default native
+// surface preference on capable desktop backends. Native pixel damage and
+// independent cursor optimizations remain available.
+func WithCPUCapture() Option {
+	return func(o *options) error { o.native, o.cpuCapture, o.renderNode = false, true, ""; return nil }
+}
 func WithRenderNode(path string) Option {
 	return func(o *options) error {
 		if path == "" {
 			return errors.New("go-desktop: empty render node")
 		}
 		o.renderNode = path
-		o.native = true
+		o.native, o.cpuCapture = true, false
 		return nil
 	}
 }

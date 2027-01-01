@@ -35,7 +35,7 @@ func TestRealRDPNarrowBitmapPreservesNeighbors(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- s.ServeConn(ctx, a) }()
 	defer func() { b.Close(); cancel(); link.Close(); <-done }()
-	c, e := client.Connect(ctx, b, client.ClientConfig{Username: "fixture", Password: "test-only", CertificateFingerprint: pin, Width: 640, Height: 360})
+	c, e := client.Connect(ctx, b, client.ClientConfig{Username: "fixture", Password: "test-only", CertificateFingerprint: pin, Width: 640, Height: 360, DisableGFX: true})
 	if e != nil {
 		t.Fatal(e)
 	}

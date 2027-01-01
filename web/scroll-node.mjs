@@ -1,0 +1,18 @@
+import assert from "node:assert/strict";
+import {createWheelForwarder} from "./input.js";
+let caps=1, events=[], pulses=[], scheduled, lastId=0;
+const environment={setTimeout(fn){scheduled=fn;return ++lastId},clearTimeout(){scheduled=undefined}};
+const sendScroll=(...args)=>{events.push(args);return true};
+const sender=createWheelForwarder({capabilities:()=>caps,sendScroll,pulse:(...args)=>{pulses.push(args);return true},environment});
+const p={x:22,y:15};
+assert(sender(p,.6,-.6,0));assert(sender(p,.6,-.6,0));
+assert.deepEqual(events,[[22,15,1,1,-1,false]]);
+scheduled();
+assert.deepEqual(events.at(-1),[22,15,1,0,0,true]);
+caps=2;
+assert(sender(p,2,-1,0));
+assert.deepEqual(events.at(-1),[22,15,2,6,-3,false]);
+caps=0;
+assert(sender(p,20,-20,0));assert.equal(pulses.length,0);
+assert(sender(p,20,-20,0));assert.deepEqual(pulses,[[p,0,64],[p,0,8]]);
+console.log("PASS scroll keeps signed axes, fractional pixel remainders, wheel120 and discrete accumulators, and ends continuous scroll");

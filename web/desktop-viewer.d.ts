@@ -11,6 +11,8 @@ export interface DesktopTransport {
   send(lane: TransportLane, data: Uint8Array): void;
   onData(handler: (lane: TransportLane, data: Uint8Array) => void): void;
   onClose(handler: (reason?: string, lane?: TransportLane) => void): void;
+  /** Stops only the optional Preview lane, including any reconnect attempts. */
+  closePreview?(): void;
   close(): void;
 }
 export interface DesktopTransportContext {
@@ -47,6 +49,7 @@ export class WebSocketTransport implements DesktopTransport {
   send(lane: TransportLane, data: Uint8Array): void;
   onData(handler: (lane: TransportLane, data: Uint8Array) => void): void;
   onClose(handler: (reason?: string, lane?: TransportLane) => void): void;
+  closePreview(): void;
   close(reason?: string): void;
 }
 export type DesktopCodecs = "auto" | "none" | VideoCodec | `${string},${string}` | readonly VideoCodec[];
@@ -54,7 +57,7 @@ export interface DesktopCapabilities {
   bits: number;
   input: boolean; physicalKeys: boolean; textInput: boolean; clipboard: boolean; cursor: boolean;
   displays: boolean; displayManagement: boolean; jpeg: boolean; resize: boolean; outputSize: boolean;
-  pictureLatency: boolean; colorDepth: boolean; picture: boolean; preview: boolean; touch: boolean; pen: boolean;
+  pictureLatency: boolean; colorDepth: boolean; scrollPixels:boolean; scrollWheel120:boolean; picture: boolean; preview: boolean; visualPause: boolean; touch: boolean; pen: boolean;
   h264: boolean; h265: boolean; av1: boolean; vp8: boolean; vp9: boolean;
   files: boolean; semantic: boolean; semanticActions: boolean; virtualOutputs: boolean; virtualOutputManagement: boolean;
 }
@@ -143,6 +146,9 @@ export class DesktopViewer extends EventTarget {
   /** Client-only ABI on the main thread. Raw handles are independent of the Viewer and must be closed by the caller. */
   getWasmClientAPI(options?: DesktopWasmOptions): Promise<DesktopWasmClientAPI>;
   readonly capabilities: number;
+  /** Bit 1: pixel units, bit 2: 120 wheel units per detent. */
+  readonly scrollCapabilities: number;
+  sendScroll(x:number,y:number,unit:1|2,dx:number,dy:number,end?:boolean):boolean;
   readonly inputAvailable: boolean;
   start(options?: ViewerStartOptions): Promise<void>;
   setInputEnabled(enabled: boolean): void;
@@ -154,6 +160,8 @@ export class DesktopViewer extends EventTarget {
   sendKeys(keys: readonly string[]): boolean;
   sendClipboard(text: string): boolean;
   sendClipboardContent(content: DesktopClipboardContent): boolean;
+  /** Await the Native Session peer's clipboard reply. Rejects on failure or disconnect. */
+  setClipboardContent(content: DesktopClipboardContent): Promise<void>;
   getCapabilities(): DesktopCapabilities;
   getExtensionFeatures(): number;
   /** Resolve when the extension request is accepted; its result is emitted as an extension event. */
@@ -175,6 +183,7 @@ export class DesktopViewer extends EventTarget {
   resizeDesktop(width: number, height: number): Promise<void>;
   setOutputSize(percent: number, maxWidth?: number, maxHeight?: number): Promise<void>;
   setLatencyTarget(ms: number): Promise<void>;
+  setVisualPaused(paused: boolean): Promise<number>;
   setPictureLatency(ms: number): Promise<void>;
   setColorDepth(depth: DesktopColorDepth): Promise<void>;
   capturePNG(): Promise<Blob>;
@@ -183,7 +192,10 @@ export class DesktopViewer extends EventTarget {
   addEventListener(type: "canvaschange", listener: (event: CustomEvent<{canvas: HTMLCanvasElement; previewCanvas: HTMLCanvasElement | null}>) => void, options?: boolean|AddEventListenerOptions): void;
   addEventListener(type: "state", listener: (event: CustomEvent<ViewerState>) => void, options?: boolean|AddEventListenerOptions): void;
   addEventListener(type: "stats", listener: (event: CustomEvent<ViewerStats>) => void, options?: boolean|AddEventListenerOptions): void;
-  addEventListener(type: "frame", listener: (event: CustomEvent<{width:number;height:number;sequence:number}>) => void, options?: boolean|AddEventListenerOptions): void;
+  /** First complete Native visual received, before browser decoding and drawing. Timestamp in the page's performance clock. */
+  addEventListener(type: "firstvisual", listener: (event: CustomEvent<{receivedAt: number}>) => void, options?: boolean|AddEventListenerOptions): void;
+  addEventListener(type: "visualconfirmed", listener: (event: CustomEvent<{resumeID: number}>) => void, options?: boolean|AddEventListenerOptions): void;
+  addEventListener(type: "frame", listener: (event: CustomEvent<{width:number;height:number;sequence:number;resumeID:number}>) => void, options?: boolean|AddEventListenerOptions): void;
   addEventListener(type: "cursor", listener: (event: CustomEvent<{x:number;y:number;visible:boolean;hotspotX?:number;hotspotY?:number;shapeChanged?:boolean;pixels?:Uint8Array}>) => void, options?: boolean|AddEventListenerOptions): void;
   addEventListener(type: "clipboard", listener: (event: CustomEvent<DesktopClipboardEvent>) => void, options?: boolean|AddEventListenerOptions): void;
   addEventListener(type: "extension", listener: (event: CustomEvent<DesktopExtensionEvent>) => void, options?: boolean|AddEventListenerOptions): void;

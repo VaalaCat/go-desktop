@@ -172,6 +172,7 @@ type cpuReadback struct {
 	patches                   []cpustore.Patch
 	full, fallback, reconcile bool
 	moves, dirty              int
+	motion                    []image.Point
 	time                      time.Time
 }
 
@@ -226,7 +227,7 @@ func (c *cpuCapture) loop(ctx context.Context, d sc.Display, size image.Point) {
 				baseline.full(r.time)
 			}
 		} else {
-			e = c.store.PublishPatches(r.patches, r.time)
+			e = c.store.PublishPatchesWithMotion(r.patches, r.time, r.motion)
 			if e == nil {
 				baseline.patch()
 			}
@@ -341,6 +342,9 @@ func (c *cpuCapture) readback(ctx context.Context, x *device, staging uintptr, s
 			rects = planned
 			out.moves = len(moves)
 			out.dirty = len(dirty)
+			if metadata.complete && info.Accumulated == 1 && info.Coalesced == 0 && info.Protected == 0 {
+				out.motion = dxgiMotionHints(1, moves).Vectors
+			}
 		}
 	}
 	if out.full {

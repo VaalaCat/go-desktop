@@ -561,6 +561,9 @@ func (c *capture) acquire(ctx context.Context, x *device, size image.Point, seq 
 			if regions, ok := planDXGIDamage(size, moves, dirty); ok {
 				f.DamageBase = seq - 1
 				f.Damage = regions
+				if info.Accumulated == 1 && info.Coalesced == 0 && info.Protected == 0 {
+					f.Motion = dxgiMotionHints(seq-1, moves)
+				}
 			}
 			if c.metadata.complete && info.Accumulated == 1 && info.Coalesced == 0 && info.Protected == 0 && info.LastPresent != 0 {
 				evidence.DirtyPixels, evidence.DirtyOnly = denseDirtyCoverage(size, moves, dirty)

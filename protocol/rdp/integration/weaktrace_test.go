@@ -139,7 +139,7 @@ func TestRDPWeakDesktopTrace(t *testing.T) {
 			defer link.Close()
 			done := make(chan error, 1)
 			go func() { done <- s.ServeConn(ctx, a) }()
-			c, e := client.Connect(ctx, b, client.ClientConfig{Username: "fixture", Password: "test-only", CertificateFingerprint: pin, Width: w, Height: h, EnableGFX: gfx, Timeout: 10 * time.Second})
+			c, e := client.Connect(ctx, b, client.ClientConfig{Username: "fixture", Password: "test-only", CertificateFingerprint: pin, Width: w, Height: h, DisableGFX: !gfx, Timeout: 10 * time.Second})
 			if e != nil {
 				t.Fatal(e)
 			}

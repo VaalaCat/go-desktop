@@ -2,13 +2,18 @@ package session
 
 import (
 	"context"
+	"image"
 	"sync/atomic"
 	"time"
+
+	"github.com/VaalaCat/go-desktop/desktop"
+	"github.com/VaalaCat/go-desktop/internal/visual"
 )
 
 // PacingPolicy optionally bounds picture refresh and adapts the lossy encoder
-// budget to observed transport/consumer pressure. Nil in ServerConfig keeps
-// the existing pull-driven behavior. No new wire capabilities are required.
+// budget to observed transport/consumer pressure. With AllowJPEG, nil enables
+// interactive defaults. Without a hybrid policy nil retains pull-driven exact
+// behavior. No new wire capabilities are required.
 // The configured VideoFPS and VideoBitrate are ceilings (default 30 and
 // 4 Mbps when omitted). The policy never changes exact encoding quality.
 // Picture credit stays bounded by the existing negotiated session window.
@@ -16,15 +21,23 @@ type PacingPolicy struct {
 	MinFPS     float64 // default min(5, configured FPS)
 	MinBitrate int     // default 1/8 of configured bitrate (at least 1 kbps)
 	// MinJPEGQuality applies only to an already negotiated lossy JPEG update.
-	// Defaults to 55, or 40 with an explicit picture latency objective.
+	// Defaults to 55, or 40 with an active picture latency objective.
 	// The quality ceiling is ServerConfig.JPEGQuality (default 80).
 	MinJPEGQuality int
 	// TargetPictureLatency optionally budgets picture bytes under sustained
 	// transport backpressure. It allows a negotiated hybrid JPEG path to
 	// choose temporary lossy updates earlier than its normal density rule.
-	// Zero keeps the normal policy. This is a local write-time objective,
-	// not a guarantee of end-to-end display latency or measured network speed.
-	TargetPictureLatency time.Duration
+	// Zero selects the automatic interactive objective when AllowJPEG is true,
+	// otherwise no objective. A positive value explicitly favors responsiveness
+	// even before transport evidence is available. DisablePictureLatency opts
+	// out of the automatic objective (normal sustained-motion policy remains).
+	// This is a byte/time budget, not a guarantee of end-to-end latency.
+	TargetPictureLatency  time.Duration
+	DisablePictureLatency bool
+	// MinOutputScale is a network-only multiplier applied to the user's
+	// requested viewport size. Defaults to 50; 100 disables adaptation.
+	// Only negotiated, lossy-capable, explicitly scalable views use it.
+	MinOutputScale int
 	// OnSample runs on the picture worker after a completed successful
 	// write. It must return promptly; it sees metadata, never pixels.
 	OnSample func(PacingSample)
@@ -49,7 +62,10 @@ type PacingSample struct {
 	CreditWait                        time.Duration
 	TargetFPS                         float64
 	TargetBitrate, JPEGQuality        int
+	OutputScale                       int // percentage of the user-requested resolution
 	JPEGEntryBytes                    int // exact-payload threshold for considering earlier negotiated JPEG
+	// Feedback is the most recent new sample at each stage, when available.
+	Feedback [3]VisualFeedback
 }
 
 type rateController struct {
@@ -57,6 +73,13 @@ type rateController struct {
 	minRate, maxRate, bitrate       int
 	minQuality, maxQuality, quality int
 	targetPictureLatency            time.Duration
+	proactiveLatency                bool
+	initialProbeUsed                bool
+	delivery                        deliveryBudget
+	resolution                      visual.ResolutionBudget
+	resolutionSink                  desktop.AdaptiveOutputSizer
+	appliedScale                    int
+	resolutionSize                  image.Point
 	latencyOverride                 *atomic.Int64
 	defaultMinJPEGQuality           bool
 	writeGoodput                    float64 // bytes/s inferred from blocked writes
@@ -67,12 +90,27 @@ type rateController struct {
 	lastSample, lastChange, nextAt  time.Time
 	onSample                        func(PacingSample)
 	timer                           *time.Timer
+	feedback                        *feedbackTracker
+	feedbackSeen                    [3]uint32
 }
 
 func newRateController(cfg ServerConfig) *rateController {
+	if cfg.DisablePacing {
+		return nil
+	}
 	p := cfg.Pacing
 	if p == nil {
-		return nil
+		if !cfg.AllowJPEG || cfg.NativeVideoOnly {
+			return nil
+		}
+		p = &PacingPolicy{}
+	}
+	target := p.TargetPictureLatency
+	proactive := target > 0
+	if p.DisablePictureLatency {
+		target, proactive = 0, false
+	} else if target == 0 && cfg.AllowJPEG && !cfg.NativeVideoOnly {
+		target = 120 * time.Millisecond
 	}
 	fps := cfg.VideoFPS
 	if !(fps >= 1 && fps <= 120) {
@@ -95,16 +133,15 @@ func newRateController(cfg ServerConfig) *rateController {
 	defaultMinQuality := minQuality < 1 || minQuality > 100
 	if defaultMinQuality {
 		minQuality = 55
-		if p.TargetPictureLatency > 0 {
+		if target > 0 {
 			minQuality = 40
 		}
 	}
 	minQuality = min(minQuality, maxQuality)
-	target := p.TargetPictureLatency
 	if target > 0 {
 		target = max(25*time.Millisecond, min(target, 2*time.Second))
 	}
-	return &rateController{targetPictureLatency: target, defaultMinJPEGQuality: defaultMinQuality, minFPS: minFPS, maxFPS: fps, fps: fps, minRate: minRate, maxRate: bitrate, bitrate: bitrate, minQuality: minQuality, maxQuality: maxQuality, quality: maxQuality, onSample: p.OnSample}
+	return &rateController{resolution: visual.NewResolutionBudget(p.MinOutputScale), appliedScale: 100, targetPictureLatency: target, proactiveLatency: proactive, defaultMinJPEGQuality: defaultMinQuality, minFPS: minFPS, maxFPS: fps, fps: fps, minRate: minRate, maxRate: bitrate, bitrate: bitrate, minQuality: minQuality, maxQuality: maxQuality, quality: maxQuality, onSample: p.OnSample}
 }
 
 func validPictureLatency(target time.Duration) bool {
@@ -118,11 +155,20 @@ func (r *rateController) refreshPictureLatency() {
 		return
 	}
 	value := r.latencyOverride.Load()
-	if value == 0 || time.Duration(value-1) == r.targetPictureLatency {
+	if value == 0 {
 		return
 	}
-	r.targetPictureLatency = time.Duration(value - 1)
+	target := time.Duration(value - 1)
+	proactive := target > 0
+	if target == r.targetPictureLatency && proactive == r.proactiveLatency {
+		return
+	}
+	r.targetPictureLatency, r.proactiveLatency = target, proactive
 	r.budgetBad, r.budgetGood, r.writeGoodput = 0, 0, 0
+	r.delivery = deliveryBudget{}
+	if target == 0 {
+		r.resolution.Restore(time.Now())
+	}
 	if r.defaultMinJPEGQuality {
 		minQuality := 55
 		if r.targetPictureLatency > 0 {
@@ -192,15 +238,23 @@ const normalJPEGEntryBytes = 128 << 10
 // jpegEntryBudget is conservative until multiple substantive writes exceed
 // the latency objective. Small writes and a slow client's request cadence
 // alone cannot activate the low-latency lossy policy.
-func (r *rateController) jpegEntryBudget() int {
+func (r *rateController) jpegEntryBudget() int { return r.pictureBudget() }
+
+// pictureBudget is the transport-side byte budget, independent of codec.
+func (r *rateController) pictureBudget() int {
 	if r == nil {
 		return normalJPEGEntryBytes
 	}
 	r.refreshPictureLatency()
-	if r.targetPictureLatency <= 0 || r.budgetBad < 2 || r.writeGoodput <= 0 {
+	if r.targetPictureLatency <= 0 {
 		return normalJPEGEntryBytes
 	}
-	return max(8<<10, min(normalJPEGEntryBytes, int(r.writeGoodput*r.targetPictureLatency.Seconds()*0.8)))
+	r.updateDeliveryBudget(time.Now())
+	budget := normalJPEGEntryBytes
+	if r.budgetBad >= 2 && r.writeGoodput > 0 {
+		budget = budgetForGoodput(r.writeGoodput, r.targetPictureLatency)
+	}
+	return min(budget, r.delivery.budget(time.Now(), r.targetPictureLatency))
 }
 
 func (r *rateController) observePictureBudget(elapsed time.Duration, bytes int, idle bool) {
@@ -265,6 +319,23 @@ func (r *rateController) observe(workStart, writeStart, end time.Time, bytes, cr
 	writePressure := elapsed >= max(10*time.Millisecond, 3*period/4) && (credit > 0 || elapsed >= period)
 	codecPressure := lossy && r.codecTime >= period
 	creditPressure := r.creditWait >= 3*period/2 && credit == 0
+	r.updateDeliveryBudget(end)
+	var feedback [3]VisualFeedback
+	var consumerPressure bool
+	if r.feedback != nil {
+		for i, sample := range r.feedback.snapshot() {
+			if sample.DeliveryID <= r.feedbackSeen[i] {
+				continue
+			}
+			r.feedbackSeen[i] = sample.DeliveryID
+			feedback[i] = sample
+			// Slow local consumption/presentation means lower cadence.
+			// Never infer congestion or reduce fidelity from long RTT alone.
+			if sample.ConsumerTime > max(2*period, 50*time.Millisecond) {
+				consumerPressure = true
+			}
+		}
+	}
 	// A long *write* is pressure, not an idle sample. Use time before
 	// the current write to identify inactivity, otherwise consecutive
 	// multi-second replies continually reset the congestion streak.
@@ -282,9 +353,9 @@ func (r *rateController) observe(workStart, writeStart, end time.Time, bytes, cr
 	if idleGap {
 		r.bad, r.good = 0, 0
 	}
-	if !idleGap || writePressure || codecPressure {
+	if !idleGap || writePressure || codecPressure || consumerPressure {
 		switch {
-		case writePressure || codecPressure || creditPressure:
+		case writePressure || codecPressure || creditPressure || consumerPressure:
 			r.bad = min(r.bad+1, 3)
 			r.good = 0
 		case elapsed <= 9*period/20 && r.codecTime <= period/2 && r.creditWait <= period/2:
@@ -319,8 +390,18 @@ func (r *rateController) observe(workStart, writeStart, end time.Time, bytes, cr
 	// Time already spent waiting for, encoding and delivering the previous
 	// acquisition counts toward pacing. An idle source needs no extra delay.
 	r.nextAt = workStart.Add(r.interval())
+	// Resolution is a last resort. Small rectangles, exact text, codec
+	// stalls and RTT by themselves do not justify a blurrier desktop.
+	if r.resolutionSink != nil && r.targetPictureLatency > 0 && lossy && bytes >= 4096 {
+		qualityReduced := r.quality <= r.minQuality+10 || r.bitrate <= r.minRate+r.minRate/2
+		oversized := budget < normalJPEGEntryBytes && bytes > max(24<<10, 2*budget)
+		sizeUseful := int64(r.resolutionSize.X)*int64(r.resolutionSize.Y) > 320*240
+		stressed := qualityReduced && oversized && sizeUseful
+		recovered := budget >= normalJPEGEntryBytes && elapsed <= r.targetPictureLatency/3
+		r.resolution.Observe(end, stressed, recovered)
+	}
 	if r.onSample != nil {
-		r.onSample(PacingSample{PayloadBytes: bytes, OutstandingRequests: credit, WriteTime: elapsed, ServiceTime: end.Sub(workStart), CodecTime: r.codecTime, CreditWait: r.creditWait, TargetFPS: r.fps, TargetBitrate: r.bitrate, JPEGQuality: r.quality, JPEGEntryBytes: r.jpegEntryBudget()})
+		r.onSample(PacingSample{PayloadBytes: bytes, OutstandingRequests: credit, WriteTime: elapsed, ServiceTime: end.Sub(workStart), CodecTime: r.codecTime, CreditWait: r.creditWait, TargetFPS: r.fps, TargetBitrate: r.bitrate, JPEGQuality: r.quality, OutputScale: r.appliedScale, JPEGEntryBytes: r.jpegEntryBudget(), Feedback: feedback})
 	}
 }
 
@@ -333,4 +414,50 @@ func lossyPicture(k kind, payload []byte) bool {
 	}
 	m := VisualMode(payload[0])
 	return m == VisualVideo || m == VisualRegion || m == VisualRaster
+}
+
+// Calibrate a large initial exact delta with one bounded reliable prefix.
+// This does not assume that propagation delay implies poor throughput or
+// reduce LAN fidelity. If the writer accepts the prefix quickly, the next
+// fragment completes the ordinary exact picture. On a slow writer a newer
+// acquisition may supersede it, now with measured byte-budget pressure.
+func (r *rateController) initialExactProbe() bool {
+	if r == nil {
+		return false
+	}
+	r.refreshPictureLatency()
+	if r.targetPictureLatency <= 0 || r.proactiveLatency || r.initialProbeUsed {
+		return false
+	}
+	r.initialProbeUsed = true
+	return true
+}
+
+// applyResolution runs at a complete visual boundary (or stationary recovery),
+// never mutates a physical display and never overwrites manual output limits.
+func (r *rateController) applyResolution(ctx context.Context) error {
+	if r == nil || r.resolutionSink == nil {
+		return nil
+	}
+	r.refreshPictureLatency()
+	scale := r.resolution.Scale()
+	if scale == r.appliedScale {
+		return nil
+	}
+	if err := r.resolutionSink.SetAdaptiveOutputScale(ctx, scale); err != nil {
+		return err
+	}
+	r.appliedScale = scale
+	return nil
+}
+
+func (r *rateController) idleResolution(ctx context.Context, stationary bool) (bool, time.Duration, error) {
+	if r == nil || r.resolutionSink == nil {
+		return false, 0, nil
+	}
+	restore, delay := r.resolution.Idle(time.Now(), stationary)
+	if restore {
+		return true, 0, r.applyResolution(ctx)
+	}
+	return false, delay, nil
 }

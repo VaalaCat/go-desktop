@@ -108,25 +108,43 @@ func (s *Server) videoPreferences() []media.Codec {
 	}
 	return defaultVideoCodecs
 }
-func (s *Server) probeEncoders(ctx context.Context) (Features, Features, error) {
+
+type encoderOffer struct {
+	codecs, regions       Features
+	native, nativeRegions Features
+}
+
+func (s *Server) probeEncoders(ctx context.Context) (encoderOffer, error) {
+	var out encoderOffer
 	if s.Config.VideoProvider == nil {
-		return 0, 0, nil
+		return out, nil
 	}
 	caps, e := s.Config.VideoProvider.Probe(ctx)
 	if e != nil {
-		return 0, 0, e
+		return out, e
 	}
-	var f, region Features
 	for _, c := range caps {
-		if c.Encode && (s.Config.VideoNative && c.NativeEncode || !s.Config.VideoNative && !c.NativeOnly) {
-			f |= codecFeature(c.Codec)
+		if !c.Encode {
+			continue
+		}
+		feature := codecFeature(c.Codec)
+		if c.NativeEncode {
+			out.native |= feature
+			if c.NativeRegionEncode {
+				out.nativeRegions |= feature
+			}
+		}
+		if s.Config.VideoNative && c.NativeEncode || !s.Config.VideoNative && !c.NativeOnly {
+			out.codecs |= feature
 			if !s.Config.VideoNative || c.NativeRegionEncode {
-				region |= codecFeature(c.Codec)
+				out.regions |= feature
 			}
 		}
 	}
-	return f & codecOffer(s.videoPreferences()), region, nil
+	out.codecs &= codecOffer(s.videoPreferences())
+	return out, nil
 }
+
 func selectCodec(f Features, order []media.Codec) Features {
 	for _, c := range order {
 		k := codecFeature(c)
@@ -193,6 +211,7 @@ func parseNegotiatedVideoPacket(b []byte, maxPixels int, prior uint64, codec med
 
 type genericEncoder struct {
 	enc         video.Encoder
+	native      bool
 	origin      time.Time
 	lastPTS     int64
 	rate        *rateController // owned by the same picture worker; survives codec reset
@@ -293,6 +312,12 @@ func (g *genericEncoder) encode(ctx context.Context, cfg ServerConfig, c media.C
 		start := time.Now()
 		defer func() { g.rate.codecTime += time.Since(start) }()
 	}
+	if g.enc == nil || g.native != cfg.VideoNative {
+		if g.enc != nil && g.native != cfg.VideoNative {
+			g.noLiveRate = false
+		}
+		reset = true
+	}
 	if !reset {
 		var err error
 		reset, err = g.adaptRate(ctx)
@@ -325,6 +350,7 @@ func (g *genericEncoder) encode(ctx context.Context, cfg ServerConfig, c media.C
 		if e != nil || g.enc == nil {
 			return nil, errors.Join(e, ErrUnsupported)
 		}
+		g.native = opts.Native
 		g.origin = when
 		g.bitrate = opts.Bitrate
 		g.rateChanged = time.Now()

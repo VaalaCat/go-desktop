@@ -277,6 +277,13 @@ func bindDisplayOperations(obj js.Value) {
 		}
 		return nil, s.SetColorDepth(context.Background(), frame.ColorDepth(a[1].Int()))
 	})
+	bindDisplayOperation(obj, "setVisualPaused", 2, func(s *nativeBrowserSession, a []js.Value) (any, error) {
+		if a[1].Type() != js.TypeBoolean {
+			return nil, errDisplayArguments
+		}
+		id, err := s.SetVisualPaused(context.Background(), a[1].Bool())
+		return float64(id), err
+	})
 	bindDisplayOperation(obj, "setPictureLatency", 2, func(s *nativeBrowserSession, a []js.Value) (any, error) {
 		if !number(a[1]) {
 			return nil, errDisplayArguments

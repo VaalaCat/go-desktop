@@ -9,6 +9,7 @@ import (
 
 	"github.com/VaalaCat/go-desktop/codec/h264"
 	"github.com/VaalaCat/go-desktop/frame"
+	"github.com/VaalaCat/go-desktop/internal/visual"
 )
 
 // RegionVideoPolicy opts into one persistent, even-aligned moving video
@@ -96,6 +97,51 @@ func roiCandidate(dirty []image.Rectangle, bounds image.Rectangle, p RegionVideo
 	}
 	return best
 }
+
+// videoContentEligible identifies continuous content for fast video entry.
+// Uniform bars/backdrops may accompany continuous content.
+// Use the same classifier as raster/RDP/VNC; solid is byte-proven.
+func videoContentEligible(src frame.PixelReader, r image.Rectangle) bool {
+	continuous := false
+	for _, p := range visual.Partition(src, r, 128) {
+		if p.Content == visual.Continuous {
+			continuous = true
+		} else if _, solid := frame.SolidBGRA(src, p.Rect); !solid {
+			return false
+		}
+	}
+	return continuous
+}
+
+// A dense bounding box alone can include text because scrolling and typing
+// also produce damage. Narrow the candidate to continuous image structure;
+// preserve unrelated structured tiles during fast entry.
+func contentROICandidate(src frame.PixelReader, dirty []image.Rectangle, bounds image.Rectangle, p RegionVideoPolicy) image.Rectangle {
+	candidate := roiCandidate(dirty, bounds, p)
+	if candidate.Empty() {
+		return candidate
+	}
+	if videoContentEligible(src, candidate) {
+		return candidate
+	}
+	var best image.Rectangle
+	var bestArea int64
+	for _, part := range visual.Partition(src, candidate, 128) {
+		r := part.Rect
+		if part.Content != visual.Continuous || r.Dx()%2 != 0 || r.Dy()%2 != 0 || r.Dx()*r.Dy() < p.MinPixels {
+			continue
+		}
+		coverage := dirtyInRegion(dirty, r)
+		if coverage*2 < int64(r.Dx())*int64(r.Dy()) {
+			continue
+		}
+		if coverage > bestArea {
+			best, bestArea = r, coverage
+		}
+	}
+	return best
+}
+
 func dirtyInRegion(dirty []image.Rectangle, r image.Rectangle) int64 {
 	var n int64
 	for _, d := range dirty {
@@ -172,7 +218,9 @@ func (s *Server) prepareRegion(ctx context.Context, h *hybridState, enc FrameEnc
 	var au []byte
 	var packet []byte
 	var e error
-	if native {
+	if h.codec != "" {
+		packet, e = s.encodeGenericHybrid(ctx, h, f, paired, roi.Size(), roi, reset, limit-visualHeader-regionHeader, 0)
+	} else if native {
 		// Native crop receives only the coherent full surface selected by
 		// ReadVisual. Never resample a different acquisition or CPU upload.
 		if paired.Surface == nil || f.Time.IsZero() || paired.Sequence != f.Sequence || !paired.Time.Equal(f.Time) {
@@ -182,11 +230,7 @@ func (s *Server) prepareRegion(ctx context.Context, h *hybridState, enc FrameEnc
 		if err != nil || desc.Size != f.Buffer.Bounds().Size() {
 			return nil, frame.ErrSurfaceUnavailable
 		}
-		if h.codec != "" {
-			packet, e = h.generic.encode(ctx, s.Config, h.codec, roi.Size(), f.Sequence, f.Time, nil, paired.Surface, roi, reset, limit-visualHeader-regionHeader, 0)
-		} else {
-			au, e = h.legacyRate.encode(ctx, h.generic.rate, s.Config.VideoBitrate, h.native, func() ([]byte, error) { return h.native.EncodeSurface(ctx, paired, reset) })
-		}
+		au, e = h.legacyRate.encode(ctx, h.generic.rate, s.Config.VideoBitrate, h.native, func() ([]byte, error) { return h.native.EncodeSurface(ctx, paired, reset) })
 	} else {
 		pixels, err := frame.New(roi.Dx(), roi.Dy(), 0)
 		if err != nil {
@@ -195,13 +239,9 @@ func (s *Server) prepareRegion(ctx context.Context, h *hybridState, enc FrameEnc
 		for y := 0; y < roi.Dy(); y++ {
 			copy(pixels.Row(y, 0, roi.Dx()), f.Buffer.Row(roi.Min.Y+y, roi.Min.X, roi.Dx()))
 		}
-		if h.codec != "" {
-			packet, e = h.generic.encode(ctx, s.Config, h.codec, roi.Size(), f.Sequence, f.Time, pixels, nil, image.Rectangle{}, reset, limit-visualHeader-regionHeader, 0)
-		} else {
-			au, e = h.legacyRate.encode(ctx, h.generic.rate, s.Config.VideoBitrate, h.cpu, func() ([]byte, error) {
-				return h.cpu.Encode(ctx, frame.Frame{Buffer: pixels, Sequence: f.Sequence, Time: f.Time}, reset)
-			})
-		}
+		au, e = h.legacyRate.encode(ctx, h.generic.rate, s.Config.VideoBitrate, h.cpu, func() ([]byte, error) {
+			return h.cpu.Encode(ctx, frame.Frame{Buffer: pixels, Sequence: f.Sequence, Time: f.Time}, reset)
+		})
 	}
 	if e != nil {
 		return nil, e
@@ -286,37 +326,40 @@ func validateRegionDelta(b []byte, roi image.Rectangle) bool {
 }
 func (c *Client) applyRegion(p []byte) (VisualUpdate, error) {
 	if !c.n.features.Has(FeatureRegionVisual) || c.visualMode != VisualLossless && c.visualMode != VisualRegion || len(p) < regionHeader+minFramePayload+21 {
-		return VisualUpdate{}, ErrProtocol
+		return VisualUpdate{}, protocolError("viewer.region_transition previous=%d seq=%d length=%d", c.visualMode, c.visualSeq, len(p))
 	}
 	x, y := int(binary.BigEndian.Uint16(p)), int(binary.BigEndian.Uint16(p[2:]))
 	w, h := int(binary.BigEndian.Uint16(p[4:])), int(binary.BigEndian.Uint16(p[6:]))
 	roi := image.Rect(x, y, x+w, y+h)
 	if roi.Empty() || w%2 != 0 || h%2 != 0 || c.decoder.last.Buffer == nil || !roi.In(c.decoder.last.Buffer.Bounds()) || roi == c.decoder.last.Buffer.Bounds() {
-		return VisualUpdate{}, ErrProtocol
+		return VisualUpdate{}, protocolError("viewer.region_geometry x=%d y=%d width=%d height=%d", x, y, w, h)
 	}
 	k := uint64(binary.BigEndian.Uint32(p[8:]))
 	p = p[regionHeader:]
 	if k < uint64(minFramePayload) || k > uint64(len(p)-21) {
-		return VisualUpdate{}, ErrProtocol
+		return VisualUpdate{}, protocolError("viewer.region_background_length background=%d length=%d", k, len(p))
 	}
 	b, v := p[:int(k)], p[int(k):]
 	hdr, _, ok := readExactFrameHeader(b[:len(b)-frameChecksumSize])
 	if !ok || !validateRegionDelta(b, roi) {
-		return VisualUpdate{}, ErrProtocol
+		return VisualUpdate{}, protocolError("viewer.region_background length=%d", len(b))
 	}
 	prior := uint64(0)
 	if c.visualMode == VisualRegion {
 		if c.visualRegion != roi {
-			return VisualUpdate{}, ErrProtocol
+			return VisualUpdate{}, protocolError("viewer.region_changed seq=%d", c.visualSeq)
 		}
 		prior = c.visualSeq
 	}
 	video, e := parseNegotiatedVideoPacket(v, c.n.pixels, prior, negotiatedCodec(c.n.features))
+	if errors.Is(e, ErrProtocol) {
+		return VisualUpdate{}, protocolError("viewer.region_video_payload length=%d seq=%d", len(v), prior)
+	}
 	if e != nil {
 		return VisualUpdate{}, e
 	}
 	if video.Sequence <= c.visualSeq || video.Size != roi.Size() || video.Sequence != hdr.sequence || c.visualMode != VisualRegion && !video.Reset || !c.visualClock.valid(video) {
-		return VisualUpdate{}, ErrProtocol
+		return VisualUpdate{}, protocolError("viewer.region_video previous_seq=%d seq=%d background_seq=%d", c.visualSeq, video.Sequence, hdr.sequence)
 	}
 	if video.Reset && negotiatedCodec(c.n.features) == "" {
 		if e = h264.ValidateStart(video.AnnexB); e != nil {
@@ -345,6 +388,33 @@ func (h *hybridState) observeRegion(candidate image.Rectangle, p RegionVideoPoli
 	}
 	return h.regionFrames >= p.EnterFrames
 }
+
+// observeVideoMotion tracks a stable area and returns its covering rectangle after sustained motion.
+func (h *hybridState) observeVideoMotion(now, started time.Time, candidate image.Rectangle, maxArea float64) image.Rectangle {
+	if candidate.Empty() {
+		h.motionFrames = 0
+		return image.Rectangle{}
+	}
+	cover := h.motionRegion.Union(candidate)
+	overlap := h.motionCandidate.Intersect(candidate)
+	// Do not count time between picture requests as quiet capture time.
+	quietSince := h.lastMotion
+	if quietSince.Before(started) {
+		quietSince = started
+	}
+	if h.motionFrames == 0 || now.Sub(quietSince) > 500*time.Millisecond ||
+		2*overlap.Dx()*overlap.Dy() <= max(h.motionCandidate.Dx()*h.motionCandidate.Dy(), candidate.Dx()*candidate.Dy()) ||
+		float64(cover.Dx())*float64(cover.Dy()) > maxArea {
+		h.motionSince, h.motionFrames, cover = now, 0, candidate
+	}
+	h.motionCandidate, h.motionRegion, h.lastMotion = candidate, cover, now
+	h.motionFrames++
+	if h.motionFrames >= 4 && now.Sub(h.motionSince) >= time.Second {
+		return cover
+	}
+	return image.Rectangle{}
+}
+
 func (h *hybridState) setRegion(f frame.PixelFrame, r image.Rectangle) {
 	h.mode, h.seq, h.previous, h.lastVideo, h.region = VisualRegion, f.Sequence, f, time.Now(), r
 }

@@ -68,6 +68,7 @@ type Frame struct {
 	// a sequence or have only a partial baseline must ignore the hint.
 	DamageBase uint64
 	Damage     []image.Rectangle
+	Motion     MotionHints
 }
 
 // Update points at the current decoded framebuffer. Buffer is borrowed until

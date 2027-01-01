@@ -60,3 +60,5 @@ func (p Provider) ProbeNativeDecoderSize(ctx context.Context, c video.DecoderCon
 	}
 	return d.Close()
 }
+
+func probePlatformCPUDecoder(context.Context) ([]video.Capability, error) { return nil, nil }

@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 use go_desktop_wasi::{
-    Clipboard, ClipboardContent, Cursor, CursorInfo, Features, Frame, NativeFeatures, NativeInput,
+    Clipboard, ClipboardContent, Cursor, CursorInfo, Features, Frame, NativeFeatures, NativeInput, NativeScroll, NativeScrollUnit,
     Options, Reactor, Role, Status,
 };
 
@@ -202,6 +202,7 @@ fn direct_roundtrip(module: &wasmtime::Module) -> Result<()> {
         cursor: true,
         clipboard: true,
         input: true,
+        scroll_units:3,
     };
     let mut p = Pair {
         server: Reactor::open_native(
@@ -243,6 +244,10 @@ fn direct_roundtrip(module: &wasmtime::Module) -> Result<()> {
             })
         ))
     })?;
+    assert_eq!(p.client.native_scroll_units()?,3);
+    let scroll=NativeScroll{x:12,y:14,unit:NativeScrollUnit::Pixels,dx:3,dy:-7,frame_width:79,frame_height:52,end:false};
+    p.client.send_native_scroll(scroll)?;
+    p.until(|p|Ok(matches!(p.server.next_native_input()?,Some(NativeInput::Scroll(v)) if v==scroll)))?;
     p.client.type_text("直接输入😀")?;
     p.until(|p| {
         Ok(matches!(p.server.next_native_input()?,Some(NativeInput::Text(v)) if v=="直接输入😀"))

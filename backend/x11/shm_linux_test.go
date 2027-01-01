@@ -4,9 +4,16 @@ package x11
 
 import (
 	"bytes"
+	"encoding/binary"
+	"fmt"
 	"image"
+	"io"
+	"net"
 	"os"
+	"path/filepath"
+	"strconv"
 	"testing"
+	"time"
 
 	"github.com/jezek/xgb"
 	"github.com/jezek/xgb/shm"
@@ -69,4 +76,88 @@ func TestOwnedX11MITSHMReadback(t *testing.T) {
 		}
 	}
 	t.Log("actual MIT-SHM shared bytes RGB-match normal GetImage")
+}
+
+func TestProviderConnectLocalDisplay(t *testing.T) {
+	for i, tc := range []struct {
+		name            string
+		abstract, stale bool
+	}{
+		{"missing file", true, false},
+		{"stale file", true, true},
+		{"file only", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const setupSize = 40
+			display := 10000000 + os.Getpid()*10 + i
+			path := fmt.Sprintf("/tmp/.X11-unix/X%d", display)
+			if _, err := os.Lstat(path); !os.IsNotExist(err) {
+				t.Fatalf("test display path already in use: %s", path)
+			}
+			listen := func(address string) *net.UnixListener {
+				listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: address, Net: "unix"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = listener.Close() })
+				return listener
+			}
+			if tc.stale {
+				listener := listen(path)
+				listener.SetUnlinkOnClose(false)
+				_ = listener.Close()
+				t.Cleanup(func() { _ = os.Remove(path) })
+			}
+			address := path
+			if tc.abstract {
+				address = "@" + address
+			}
+			listener := listen(address)
+			host, err := os.Hostname()
+			if err != nil {
+				t.Fatal(err)
+			}
+			const cookie = "fixture-test-123"
+			var auth bytes.Buffer
+			_ = binary.Write(&auth, binary.BigEndian, uint16(256))
+			for _, field := range []string{host, strconv.Itoa(display), "MIT-MAGIC-COOKIE-1", cookie} {
+				_ = binary.Write(&auth, binary.BigEndian, uint16(len(field)))
+				auth.WriteString(field)
+			}
+			authority := filepath.Join(t.TempDir(), "authority")
+			if err := os.WriteFile(authority, auth.Bytes(), 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("XAUTHORITY", authority)
+			go func() {
+				conn, err := listener.AcceptUnix()
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(time.Second))
+				var setupRequest [48]byte
+				if _, err := io.ReadFull(conn, setupRequest[:]); err != nil {
+					return
+				}
+				if string(setupRequest[12:30]) != "MIT-MAGIC-COOKIE-1" || string(setupRequest[32:]) != cookie {
+					return
+				}
+				var setup [setupSize]byte
+				setup[0], setup[2], setup[6] = 1, 11, (setupSize-8)/4
+				binary.LittleEndian.PutUint32(setup[12:16], 0x200000)
+				binary.LittleEndian.PutUint32(setup[16:20], 0x1fffff)
+				_, _ = conn.Write(setup[:])
+				_, _ = io.Copy(io.Discard, conn)
+			}()
+			x, err := NewProvider(Options{Display: fmt.Sprintf(":%d.1", display)}).connect(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer x.Close()
+			if x.DisplayNumber != display || x.DefaultScreen != 1 {
+				t.Fatalf("display=%d screen=%d", x.DisplayNumber, x.DefaultScreen)
+			}
+		})
+	}
 }

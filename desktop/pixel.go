@@ -21,6 +21,14 @@ type OutputSizer interface {
 	SetOutputSize(ctx context.Context, percent int, maxSize image.Point) error
 }
 
+// AdaptiveOutputSizer exposes a per-view network scale independent of the
+// caller's OutputSizer dimensions. A value of 100 restores the user's chosen
+// resolution, not necessarily the source resolution. Implementations must
+// preserve input mapping, cursor mapping and source display mode.
+type AdaptiveOutputSizer interface {
+	SetAdaptiveOutputScale(ctx context.Context, percent int) error
+}
+
 // ColorDepthSetter changes the color depth of the transmitted view, not the source.
 type ColorDepthSetter interface {
 	SetColorDepth(ctx context.Context, depth frame.ColorDepth) error

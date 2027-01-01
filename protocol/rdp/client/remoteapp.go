@@ -46,7 +46,7 @@ func ConnectRemoteApp(ctx context.Context, conn net.Conn, cfg ClientConfig, alia
 	if _, e := (rail.ExecuteRequest{ExeOrFile: alias}).PDU(); e != nil {
 		return reject(e)
 	}
-	if cfg.EnableGFX || cfg.H264Decoder != nil || cfg.EnableClipboard || cfg.EnableFileClipboard || cfg.MaxTouchContacts != 0 || cfg.EnableCursor {
+	if cfg.H264Decoder != nil || cfg.EnableClipboard || cfg.EnableFileClipboard || cfg.MaxTouchContacts != 0 || cfg.EnableCursor {
 		return reject(errors.New("rdp: classic RemoteApp extensions unsupported"))
 	}
 	c, e := connect(ctx, conn, cfg, alias)
@@ -102,11 +102,12 @@ func (r *RemoteAppClient) SendInput(windowID uint32, ev desktop.Event) error {
 	if c.closed.Load() || w == nil || w.ID != windowID {
 		return desktop.ErrTargetUnavailable
 	}
-	if ev.Kind == desktop.Pointer {
+	if ev.Kind == desktop.Pointer || ev.Kind == desktop.Scroll {
 		if !ev.Position.In(image.Rect(0, 0, int(w.Width), int(w.Height))) {
 			return desktop.ErrUnsupportedInput
 		}
 		ev.Position = ev.Position.Add(image.Pt(int(w.X), int(w.Y)))
+		ev.FrameSize = image.Point{}
 	}
 	return c.SendInput(ev)
 }

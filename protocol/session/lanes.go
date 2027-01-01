@@ -21,7 +21,7 @@ import (
 type Lanes struct {
 	Control io.ReadWriteCloser
 	Picture io.ReadWriteCloser
-	// Preview optionally carries expiring independent JPEG fragments; it
+	// Preview optionally carries expiring independent raster fragments; it
 	// never carries control, geometry or the authoritative exact baseline.
 	Preview PreviewLane
 }

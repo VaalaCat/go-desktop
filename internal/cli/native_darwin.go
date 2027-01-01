@@ -33,6 +33,6 @@ func nativeProvider(ctx context.Context, o nativeOptions) (desktop.Provider, err
 		return nil, fmt.Errorf("DXGI/GDI options are Windows-specific")
 	}
 	return prepareNativeProvider(ctx, o, func(o nativeOptions) desktop.Provider {
-		return darwin.NewProvider(darwin.Options{FPS: o.fps, AllowResize: o.resize, NativeSurfaces: o.nativeSurfaces, AllowInput: o.input, AllowClipboard: o.clipboard, IndependentCursor: o.independentCursor, AllowPrivateVirtual: o.virtual, VirtualName: o.name, VirtualSerial: o.serial})
+		return darwin.NewProvider(darwin.Options{FPS: o.fps, AllowResize: o.resize, NativeSurfaces: o.nativeSurfaces, PreferNativeSurfaces: o.optionalRights && !o.cpuCapture, AllowInput: o.input, AllowClipboard: o.clipboard, IndependentCursor: o.independentCursor, AllowPrivateVirtual: o.virtual, VirtualName: o.name, VirtualSerial: o.serial})
 	})
 }

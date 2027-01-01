@@ -34,10 +34,11 @@ var ErrClosed = errcode.New("closed", "session host: closed or unavailable")
 
 type Options struct {
 	Cursor, Clipboard, Input    bool
+	ScrollUnits                 desktop.ScrollUnit // server host-declared precise units
 	AllowJPEG, Displays, Resize bool
 	HandshakeTimeout            time.Duration
 	// Optional independent host-owned reliable picture queue and best-effort
-	// JPEG preview queue. Zero keeps the original single-stream behavior.
+	// raster preview queue. Zero keeps the original single-stream behavior.
 	PictureCapacity, PreviewCapacity int
 	// Optional reliable-lane credit ceiling and max message size.
 	PictureWindow, MaxPayload int
@@ -55,6 +56,8 @@ type Options struct {
 	// hybrid or region clients. Empty preserves the original H.264 offer.
 	// The list offers a set; the server chooses its preferred mutual codec.
 	VideoCodecs []media.Codec
+	// RasterAfterVideo opts in when the host draws video before the next raster update.
+	RasterAfterVideo bool
 }
 
 func validateCodecs(codecs []media.Codec) error {
@@ -79,31 +82,33 @@ type FrameInfo struct {
 	Sequence              uint64
 }
 type Session struct {
-	stream           *queue.Stream
-	change           *hostwake.Change
-	picture          *queue.Stream
-	preview          *queue.Datagrams
-	cancel           context.CancelFunc
-	mu               sync.Mutex
-	status           Status
-	err              error
-	source           *source
-	client           *native.Client
-	opt              Options
-	frameInfo        FrameInfo
-	operationErrors  []error
-	cursor           desktop.Cursor
-	cursorReady      bool
-	clipboard        desktop.ClipboardSnapshot
-	commands         chan InputEvent
-	commandBytes     int
-	maxPixels        int
-	videoOnly        bool
-	visual           native.VisualUpdate
-	videoPacket      native.VideoPacket
-	visualConsumed   chan struct{}
-	extensionPending bool
-	extensionResult  *ExtensionResult
+	stream             *queue.Stream
+	change             *hostwake.Change
+	picture            *queue.Stream
+	preview            *queue.Datagrams
+	cancel             context.CancelFunc
+	done               <-chan struct{}
+	mu                 sync.Mutex
+	status             Status
+	err                error
+	source             *source
+	client             *native.Client
+	opt                Options
+	frameInfo          FrameInfo
+	operationErrors    []error
+	cursor             desktop.Cursor
+	cursorReady        bool
+	clipboard          desktop.ClipboardSnapshot
+	commands           chan InputEvent
+	commandBytes       int
+	maxPixels          int
+	videoOnly          bool
+	visual             native.VisualUpdate
+	lastVisualDelivery uint32
+	videoPacket        native.VideoPacket
+	visualConsumed     chan struct{}
+	extensionPending   bool
+	extensionResult    *ExtensionResult
 }
 
 func newSession(capacity, max int, trusted bool, opt Options) (*Session, context.Context, error) {
@@ -159,7 +164,7 @@ func newSession(capacity, max int, trusted bool, opt Options) (*Session, context
 	if preview != nil {
 		preview.SetHostWake(change.Wake())
 	}
-	return &Session{stream: q, change: change, picture: picture, preview: preview, cancel: cancel, status: Connecting, opt: opt, commands: make(chan InputEvent, 128), maxPixels: max}, ctx, nil
+	return &Session{stream: q, change: change, picture: picture, preview: preview, cancel: cancel, done: ctx.Done(), status: Connecting, opt: opt, commands: make(chan InputEvent, 128), maxPixels: max}, ctx, nil
 }
 
 // OnChange registers the callback for coalesced host-visible updates. Nil unregisters it.
@@ -213,7 +218,7 @@ func newClient(capacity, max int, trusted bool, opt Options, mode clientMode) (*
 	features := native.FeatureFrames | native.FeatureOutputSize | native.FeatureColorDepth
 	video := mode == clientVideo
 	if mode == clientHybrid || mode == clientRegion {
-		features |= native.FeatureHybridVisual
+		features |= native.FeatureHybridVisual | native.FeatureVisualPause
 		if mode == clientRegion {
 			features |= native.FeatureRegionVisual
 		}
@@ -225,6 +230,9 @@ func newClient(capacity, max int, trusted bool, opt Options, mode clientMode) (*
 	s.visualConsumed = make(chan struct{}, 1)
 	if opt.AllowJPEG && (mode == clientHybrid || mode == clientRegion) {
 		features |= native.FeatureVisualRaster | native.FeaturePictureLatency
+		if opt.RasterAfterVideo {
+			features |= native.FeatureRasterAfterVideo
+		}
 	}
 	if opt.Displays {
 		features |= native.FeatureDisplays | native.FeatureDisplayManagement
@@ -321,6 +329,9 @@ func NewServer(capacity, max, w, h int, trusted bool, opt Options) (*Session, er
 		b.Pix[i] = 255
 	}
 	src := newSource(b, s.change.Wake())
+	if opt.Input {
+		src.scrollUnits = opt.ScrollUnits
+	}
 	s.source = src
 	s.status = Ready
 	var provider desktop.Source = src
@@ -452,6 +463,10 @@ func (s *Session) commandLoop(ctx context.Context, c *native.Client) {
 				e = c.Pen(ctx, *ev.PenEvent)
 			case desktop.Clipboard:
 				e = c.SetClipboard(ctx, desktop.ClipboardContent{Text: ev.Text, PNG: ev.PNG})
+				if ev.clipboardReply != nil {
+					ev.clipboardReply <- e
+					continue
+				}
 			default:
 				e = c.Input(ctx, ev.Event)
 			}
@@ -573,6 +588,15 @@ func (s *Session) SetColorDepth(ctx context.Context, depth frame.ColorDepth) err
 	return c.SetColorDepth(ctx, depth)
 }
 
+// SetVisualPaused pauses reliable pictures and previews without disconnecting.
+func (s *Session) SetVisualPaused(ctx context.Context, paused bool) (uint32, error) {
+	c, err := s.sessionClient()
+	if err != nil {
+		return 0, err
+	}
+	return c.SetVisualPaused(ctx, paused)
+}
+
 // SetPictureLatency sets the picture latency objective on the connected peer.
 func (s *Session) SetPictureLatency(ctx context.Context, target time.Duration) error {
 	c, err := s.sessionClient()
@@ -583,12 +607,41 @@ func (s *Session) SetPictureLatency(ctx context.Context, target time.Duration) e
 }
 
 func (s *Session) SendInput(ev desktop.Event) error { return s.send(InputEvent{Event: ev}) }
+
+// ScrollPrecise queues a two-axis scroll in a negotiated unit. Position and
+// frameSize describe the displayed frame; dx and dy are not scaled with it.
+// Only pixel scrolling supports the end flag. Query ScrollCapabilities first.
+func (s *Session) ScrollPrecise(position, frameSize image.Point, unit desktop.ScrollUnit, dx, dy int32, end bool) error {
+	ev := desktop.ScrollEvent(position, unit, dx, dy)
+	ev.FrameSize, ev.ScrollEnd = frameSize, end
+	return s.SendInput(ev)
+}
+
 func (s *Session) SendClipboard(v desktop.ClipboardContent) error {
+	return s.queueClipboard(v, nil)
+}
+
+func (s *Session) queueClipboard(v desktop.ClipboardContent, reply chan error) error {
 	if err := v.Validate(); err != nil {
 		return err
 	}
-	return s.send(InputEvent{Event: desktop.Event{Kind: desktop.Clipboard, Text: v.Text}, PNG: bytes.Clone(v.PNG)})
+	return s.send(InputEvent{Event: desktop.Event{Kind: desktop.Clipboard, Text: v.Text}, PNG: bytes.Clone(v.PNG), clipboardReply: reply})
 }
+
+// SetClipboard queues the clipboard write in input order and waits for the remote reply.
+func (s *Session) SetClipboard(v desktop.ClipboardContent) error {
+	reply := make(chan error, 1)
+	if err := s.queueClipboard(v, reply); err != nil {
+		return err
+	}
+	select {
+	case err := <-reply:
+		return err
+	case <-s.done:
+		return ErrClosed
+	}
+}
+
 func (s *Session) send(ev InputEvent) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -599,6 +652,14 @@ func (s *Session) send(ev InputEvent) error {
 	switch ev.Kind {
 	case desktop.Key:
 		f = native.FeatureInput
+	case desktop.Scroll:
+		f = native.FeatureInput
+		if err := ev.Event.ValidateScroll(); err != nil {
+			return err
+		}
+		if !s.client.ScrollCapabilities().Has(ev.ScrollUnit) {
+			return native.ErrUnsupported
+		}
 	case desktop.Pointer:
 		f = native.FeatureInput
 		if ev.Position.X < 0 || ev.Position.Y < 0 || ev.Position.X > 65535 || ev.Position.Y > 65535 {
@@ -812,4 +873,13 @@ func (s *Session) SetPictureCredit(n int) error {
 		return ErrClosed
 	}
 	return c.SetPictureCredit(n)
+}
+
+func (s *Session) ScrollCapabilities() desktop.ScrollUnit {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.status != Ready || s.client == nil {
+		return 0
+	}
+	return s.client.ScrollCapabilities()
 }

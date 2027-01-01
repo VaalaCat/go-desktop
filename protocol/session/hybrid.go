@@ -73,8 +73,10 @@ const (
 	VisualRegion
 	// VisualRaster carries independently coded image damage over the last displayed image.
 	VisualRaster VisualMode = 4
-	// VisualPreview changes only the independent JPEG overlay.
+	// VisualPreview changes only the independent raster overlay.
 	VisualPreview VisualMode = 5
+	// VisualUnchanged confirms the retained picture after resuming without damage.
+	VisualUnchanged VisualMode = 7
 	// VisualVideo is the codec-independent name of the legacy numeric video mode.
 	VisualVideo = VisualH264
 )
@@ -82,12 +84,18 @@ const (
 // VisualUpdate must be drawn in return order, including multiple updates
 // with the same sequence. A preview never advances the reliable sequence.
 type VisualUpdate struct {
-	Mode    VisualMode
-	Frame   frame.Frame     // immutable exact background, VisualLossless or VisualRegion
-	Video   VideoPacket     // Annex-B, VisualH264 or VisualRegion
-	Region  image.Rectangle // overlay bounds for VisualRegion
-	Raster  RasterUpdate    // compressed rectangles, VisualRaster
-	Preview *PreviewUpdate  // optional overlay change, also on reliable updates
+	// DeliveryID identifies the reliable update for ReportPresentation, not a frame sequence. Zero means unavailable or preview.
+	DeliveryID uint32
+	// ReceivedAt is the local time at which the last wire reply for the reliable visual arrived.
+	ReceivedAt time.Time
+	// ResumeID identifies the resumed visual epoch; zero is the initial epoch.
+	ResumeID uint32
+	Mode     VisualMode
+	Frame    frame.Frame     // immutable exact background, VisualLossless or VisualRegion
+	Video    VideoPacket     // Annex-B, VisualH264 or VisualRegion
+	Region   image.Rectangle // overlay bounds for VisualRegion
+	Raster   RasterUpdate    // compressed rectangles, VisualRaster
+	Preview  *PreviewUpdate  // optional overlay change, also on reliable updates
 	// Reset signals a new presentation context. On lossless repair, display
 	// the entire reconstructed Frame, even if it arrived as a wire delta.
 	Reset bool
@@ -97,7 +105,7 @@ func (v VisualUpdate) Sequence() uint64 {
 	if v.Mode == VisualH264 {
 		return v.Video.Sequence
 	}
-	if v.Mode == VisualRaster || v.Mode == VisualPreview {
+	if v.Mode == VisualRaster || v.Mode == VisualPreview || v.Mode == VisualUnchanged {
 		return v.Raster.Sequence
 	}
 	return v.Frame.Sequence
@@ -106,7 +114,7 @@ func (v VisualUpdate) Size() image.Point {
 	if v.Mode == VisualH264 {
 		return v.Video.Size
 	}
-	if v.Mode == VisualRaster || v.Mode == VisualPreview {
+	if v.Mode == VisualRaster || v.Mode == VisualPreview || v.Mode == VisualUnchanged {
 		return v.Raster.Size
 	}
 	if v.Frame.Buffer != nil {
@@ -130,53 +138,78 @@ func (c *Client) NextVisual(ctx context.Context) (VisualUpdate, error) {
 	c.visualMu.Lock()
 	defer c.visualMu.Unlock()
 	var p []byte
-	var err error
-	if c.preview == nil {
-		p, err = c.nextPicture(ctx, FeatureHybridVisual, getVisual)
-	} else {
-		if err := c.fillPictures(ctx, FeatureHybridVisual, getVisual); err != nil {
+	var gen uint64
+	var resumeID uint32
+	for {
+		var err error
+		if c.preview == nil {
+			p, err = c.nextPicture(ctx, FeatureHybridVisual, getVisual)
+		} else {
+			if err := c.fillPictures(ctx, FeatureHybridVisual, getVisual); err != nil {
+				return VisualUpdate{}, err
+			}
+			reply := c.pictureReplies[0]
+			var m message
+		loop:
+			for {
+				// Process a ready reliable reply before late overlay changes.
+				select {
+				case m = <-reply:
+					break loop
+				default:
+				}
+				if p := c.preview.take(); p != nil {
+					return VisualUpdate{Mode: VisualPreview, Raster: RasterUpdate{Sequence: c.visualSeq, Size: c.preview.geometry.size}, Preview: p}, nil
+				}
+				select {
+				case m = <-reply:
+					break loop
+				case <-c.preview.changed:
+				case <-ctx.Done():
+					c.finish(ctx.Err())
+					return VisualUpdate{}, ctx.Err()
+				case <-c.done:
+					return VisualUpdate{}, c.Err()
+				}
+			}
+			p, err = c.consumePicture(m)
+		}
+		if err != nil {
 			return VisualUpdate{}, err
 		}
-		reply := c.pictureReplies[0]
-		var m message
-	loop:
-		for {
-			// Process a ready reliable reply before late overlay changes.
-			select {
-			case m = <-reply:
-				break loop
-			default:
-			}
-			if p := c.preview.take(); p != nil {
-				return VisualUpdate{Mode: VisualPreview, Raster: RasterUpdate{Sequence: c.visualSeq, Size: c.preview.geometry.size}, Preview: p}, nil
-			}
-			select {
-			case m = <-reply:
-				break loop
-			case <-c.preview.changed:
-			case <-ctx.Done():
-				c.finish(ctx.Err())
-				return VisualUpdate{}, ctx.Err()
-			case <-c.done:
-				return VisualUpdate{}, c.Err()
-			}
+		if c.preview != nil {
+			gen = binary.BigEndian.Uint64(p[8:])
+			p = p[previewReliableHeader:]
 		}
-		p, err = c.consumePicture(m)
-	}
-	if err != nil {
-		return VisualUpdate{}, err
-	}
-	var gen uint64
-	if c.preview != nil {
-		gen = binary.BigEndian.Uint64(p[8:])
-		p = p[previewReliableHeader:]
+		if c.n.features.Has(FeatureVisualPause) {
+			if len(p) <= 4 {
+				err := protocolError("viewer.visual_resume length=%d", len(p))
+				c.finish(err)
+				return VisualUpdate{}, err
+			}
+			resumeID = binary.BigEndian.Uint32(p)
+			p = p[4:]
+		}
+		p, err = c.repair.accept(p, c.n.limit, c.n.features.Has(FeatureRepairChunks))
+		if err != nil {
+			c.finish(err)
+			return VisualUpdate{}, err
+		}
+		if p != nil {
+			break
+		}
 	}
 	v, err := c.applyVisual(p)
 	if err != nil {
 		c.finish(err)
 		return VisualUpdate{}, err
 	}
-	c.visualSeq, c.visualMode = v.Sequence(), v.Mode
+	v.ResumeID = resumeID
+	v.ReceivedAt = c.visualDelivery.receivedAt
+	if v.Mode == VisualUnchanged {
+		return v, nil
+	}
+	c.visualSeq, c.visualMode, c.visualSize = v.Sequence(), v.Mode, v.Size()
 	if c.preview != nil {
 		v.Preview = c.preview.confirm(previewGeometry{gen, v.Size()}, v.Sequence())
 	}
@@ -188,29 +221,33 @@ func (c *Client) NextVisual(ctx context.Context) (VisualUpdate, error) {
 	if v.Mode != VisualRegion {
 		c.visualRegion = image.Rectangle{}
 	}
+	if c.feedback != nil {
+		v.DeliveryID = c.visualDelivery.id
+		c.feedback.consumed(v.DeliveryID, c.visualDelivery.receivedAt, c.visualDelivery.dequeuedAt, time.Now())
+	}
 	return v, nil
 }
 
 func (c *Client) applyVisual(p []byte) (VisualUpdate, error) {
 	if len(p) < 5 || p[1] != 0 || p[2] != 0 || p[3] != 0 {
-		return VisualUpdate{}, ErrProtocol
+		return VisualUpdate{}, protocolError("viewer.visual_header length=%d", len(p))
 	}
 	mode := VisualMode(p[0])
 	p = p[4:]
 	switch mode {
 	case VisualLossless:
 		if len(p) < minFramePayload {
-			return VisualUpdate{}, ErrProtocol
+			return VisualUpdate{}, protocolError("viewer.lossless_length length=%d", len(p))
 		}
 		hdr, _, ok := readExactFrameHeader(p[:len(p)-frameChecksumSize])
 		if !ok {
-			return VisualUpdate{}, ErrProtocol
+			return VisualUpdate{}, protocolError("viewer.lossless_header length=%d", len(p))
 		}
 		seq := hdr.sequence
 		full := hdr.flags&frameFullFlag != 0
 		if hdr.flags&frameRegionRepairFlag != 0 {
 			if c.visualMode != VisualRegion || !c.n.features.Has(FeatureRegionVisual) {
-				return VisualUpdate{}, ErrProtocol
+				return VisualUpdate{}, protocolError("viewer.region_repair previous=%d seq=%d", c.visualMode, seq)
 			}
 			f, e := c.decoder.apply(p, c.visualRegion)
 			if e != nil {
@@ -233,32 +270,44 @@ func (c *Client) applyVisual(p []byte) (VisualUpdate, error) {
 		return VisualUpdate{Mode: mode, Frame: f, Reset: full || c.visualMode != VisualLossless}, nil
 	case VisualRegion:
 		return c.applyRegion(p)
+	case VisualUnchanged:
+		if !c.n.features.Has(FeatureVisualPause) || c.visualSeq == 0 || len(p) != 1 || p[0] != 0 {
+			return VisualUpdate{}, protocolError("viewer.visual_unchanged previous=%d seq=%d length=%d", c.visualMode, c.visualSeq, len(p))
+		}
+		return VisualUpdate{Mode: VisualUnchanged, Raster: RasterUpdate{Sequence: c.visualSeq, Size: c.visualSize}}, nil
 	case VisualRaster:
-		if !c.n.features.Has(FeatureVisualRaster) || c.visualMode != VisualLossless && c.visualMode != VisualRaster {
-			return VisualUpdate{}, ErrProtocol
+		afterVideo := c.visualMode == VisualH264 && c.n.features.Has(FeatureRasterAfterVideo)
+		if !c.n.features.Has(FeatureVisualRaster) || c.visualMode != VisualLossless && c.visualMode != VisualRaster && !afterVideo {
+			return VisualUpdate{}, protocolError("viewer.raster_transition previous=%d next=%d seq=%d", c.visualMode, mode, c.visualSeq)
 		}
 		raster, err := parseRasterUpdate(p, c.n.pixels, c.n.limit-visualHeader)
+		if errors.Is(err, ErrProtocol) {
+			return VisualUpdate{}, protocolError("viewer.raster_payload length=%d", len(p))
+		}
 		if err != nil {
 			return VisualUpdate{}, err
 		}
-		if raster.Sequence <= c.visualSeq || raster.Size != c.decoder.last.Buffer.Bounds().Size() {
-			return VisualUpdate{}, ErrProtocol
+		if raster.Sequence <= c.visualSeq || raster.Size != c.visualSize {
+			return VisualUpdate{}, protocolError("viewer.raster_geometry previous_seq=%d seq=%d width=%d height=%d", c.visualSeq, raster.Sequence, raster.Size.X, raster.Size.Y)
 		}
 		return VisualUpdate{Mode: mode, Raster: raster}, nil
 	case VisualH264:
 		if c.n.features.Has(FeatureVisualRaster) && negotiatedCodec(c.n.features) == "" {
-			return VisualUpdate{}, ErrProtocol
+			return VisualUpdate{}, protocolError("viewer.video_codec previous=%d seq=%d", c.visualMode, c.visualSeq)
 		}
 		prior := uint64(0)
 		if c.visualMode == VisualH264 {
 			prior = c.visualSeq
 		}
 		v, err := parseNegotiatedVideoPacket(p, c.n.pixels, prior, negotiatedCodec(c.n.features))
+		if errors.Is(err, ErrProtocol) {
+			return VisualUpdate{}, protocolError("viewer.video_payload length=%d seq=%d", len(p), prior)
+		}
 		if err != nil {
 			return VisualUpdate{}, err
 		}
 		if v.Sequence <= c.visualSeq || c.visualMode != VisualH264 && !v.Reset || !c.visualClock.valid(v) {
-			return VisualUpdate{}, ErrProtocol
+			return VisualUpdate{}, protocolError("viewer.video_transition previous=%d previous_seq=%d seq=%d", c.visualMode, c.visualSeq, v.Sequence)
 		}
 		if v.Reset && negotiatedCodec(c.n.features) == "" {
 			if err = h264.ValidateStart(v.AnnexB); err != nil {
@@ -270,34 +319,41 @@ func (c *Client) applyVisual(p []byte) (VisualUpdate, error) {
 		}
 		return VisualUpdate{Mode: mode, Video: v, Reset: v.Reset}, nil
 	default:
-		return VisualUpdate{}, ErrProtocol
+		return VisualUpdate{}, protocolError("viewer.visual_mode previous=%d next=%d seq=%d", c.visualMode, mode, c.visualSeq)
 	}
 }
 
 type hybridState struct {
-	preview           *previewBacklog
-	planner           lossless.DeltaPlanner
-	mode              VisualMode
-	codec             media.Codec
-	generic           genericEncoder
-	legacyRate        legacyRateBinding
-	seq               uint64
-	previous          frame.PixelFrame // latest exact capture for policy decisions
-	exactBase         frame.PixelFrame // last full exact image acknowledged by client, never video pixels
-	dense             int
-	jpegFrames        int       // consecutive large exact candidates or small JPEG changes
-	latencyJPEG       bool      // entered JPEG due to explicit congestion budget, rather than normal threshold
-	jpegProbeAfter    time.Time // bounded retry delay after a poor latency-driven candidate
-	lastVideo         time.Time // latest video, ROI or JPEG publication
-	retryAfter        time.Time
-	cpu               h264.Encoder
-	native            h264.SurfaceEncoder
-	videoSize         image.Point
-	region, candidate image.Rectangle
-	regionFrames      int
-	nativeEvidence    frame.D3D11CaptureEvidence
-	nativeTime        time.Time
-	nativeSkipped     bool // previous is the last exact CPU sample, not last video
+	preview                          *previewBacklog
+	repair                           *repairTransfer
+	planner                          lossless.DeltaPlanner
+	mode                             VisualMode
+	codec                            media.Codec
+	generic                          genericEncoder
+	preferNative, preferNativeRegion bool
+	nativeRetryAfter                 time.Time
+	legacyRate                       legacyRateBinding
+	seq                              uint64
+	resumeRefresh                    bool
+	previous                         frame.PixelFrame // latest exact capture for policy decisions
+	exactBase                        frame.PixelFrame // last full exact image acknowledged by client, never video pixels
+	dense                            int
+	jpegFrames                       int       // consecutive large exact candidates or small JPEG changes
+	latencyJPEG                      bool      // entered JPEG due to explicit congestion budget, rather than normal threshold
+	jpegProbeAfter                   time.Time // bounded retry delay after a poor latency-driven candidate
+	lastVideo                        time.Time // latest video, ROI or JPEG publication
+	retryAfter                       time.Time
+	cpu                              h264.Encoder
+	native                           h264.SurfaceEncoder
+	videoSize                        image.Point
+	region, candidate                image.Rectangle
+	regionFrames                     int
+	motionRegion, motionCandidate    image.Rectangle
+	motionSince, lastMotion          time.Time
+	motionFrames                     int
+	nativeEvidence                   frame.D3D11CaptureEvidence
+	nativeTime                       time.Time
+	nativeSkipped                    bool // previous is the last exact CPU sample, not last video
 }
 
 func (h *hybridState) closeVideo() {
@@ -340,6 +396,76 @@ func visualRectArea(rects []image.Rectangle) int64 {
 // desktop.ReadVisual has already selected a coherent paired acquisition
 // (or verified legacy freshness channel and capture timestamp). Never
 // resample a newer texture to represent a different exact frame.
+// The native representation is an optimization of a coherent acquisition,
+// not a distinct frame stream or a mandatory provider choice. If automatic
+// native input is unavailable or fails, start a fresh CPU encoder and send
+// an ordinary codec reset; the receiver never sees a dependent packet from
+// a different hardware context.
+func (s *Server) encodeGenericHybrid(ctx context.Context, h *hybridState, f frame.PixelFrame, paired frame.SurfaceFrame, size image.Point, roi image.Rectangle, reset bool, limit, prefix int) ([]byte, error) {
+	cfg := s.Config
+	prefer := h.preferNative
+	if !roi.Empty() {
+		prefer = h.preferNativeRegion
+	}
+	if cfg.VideoNative || prefer && !time.Now().Before(h.nativeRetryAfter) {
+		match := paired.Surface != nil && !f.Time.IsZero() && paired.Sequence == f.Sequence && paired.Time.Equal(f.Time)
+		if match {
+			desc, e := paired.Surface.Desc()
+			match = e == nil && (f.Buffer == nil && desc.Size == size || f.Buffer != nil && desc.Size == f.Buffer.Bounds().Size())
+		}
+		if match {
+			nativeCfg := cfg
+			nativeCfg.VideoNative = true
+			attempt, stop := ctx, func() {}
+			if !cfg.VideoNative {
+				attempt, stop = context.WithTimeout(ctx, 750*time.Millisecond)
+			}
+			out, e := h.generic.encode(attempt, nativeCfg, h.codec, size, f.Sequence, f.Time, nil, paired.Surface, roi, reset, limit, prefix)
+			stop()
+			if e == nil {
+				return out, nil
+			}
+			if cfg.VideoNative || ctx.Err() != nil {
+				return nil, e
+			}
+			h.nativeRetryAfter = time.Now().Add(30 * time.Second)
+			if e = h.generic.close(); e != nil {
+				return nil, e
+			}
+			reset = true
+		} else if cfg.VideoNative {
+			return nil, frame.ErrSurfaceUnavailable
+		}
+	}
+	if f.Buffer == nil {
+		return nil, frame.ErrSurfaceUnavailable
+	}
+	var pixels *frame.Buffer
+	if roi.Empty() {
+		pixels = f.Materialize().Buffer
+	} else {
+		var e error
+		pixels, e = frame.New(roi.Dx(), roi.Dy(), 0)
+		if e != nil {
+			return nil, e
+		}
+		for y := 0; y < roi.Dy(); y++ {
+			copy(pixels.Row(y, 0, roi.Dx()), f.Buffer.Row(roi.Min.Y+y, roi.Min.X, roi.Dx()))
+		}
+	}
+	cfg.VideoNative = false
+	return h.generic.encode(ctx, cfg, h.codec, size, f.Sequence, f.Time, pixels, nil, image.Rectangle{}, reset, limit, prefix)
+}
+
+func (h *hybridState) readPixels(ctx context.Context, source desktop.Source, native bool) (frame.PixelFrame, <-chan struct{}, error) {
+	if !native {
+		return h.preview.readPixels(ctx, source)
+	}
+	snap, ch, e := desktop.ReadSnapshot(ctx, source, frame.SnapshotCPU)
+	defer snap.Close()
+	return snap.PixelFrame(), ch, e
+}
+
 func (s *Server) prepareHybridVideo(ctx context.Context, h *hybridState, f frame.PixelFrame, paired frame.SurfaceFrame, limit int) ([]byte, error) {
 	var size image.Point
 	if f.Buffer != nil {
@@ -361,24 +487,7 @@ func (s *Server) prepareHybridVideo(ctx context.Context, h *hybridState, f frame
 			h.closeVideo()
 			h.videoSize = size
 		}
-		var pixels *frame.Buffer
-		var surface *frame.Surface
-		if s.Config.VideoNative {
-			if paired.Surface == nil || paired.Sequence != f.Sequence || f.Time.IsZero() || !paired.Time.Equal(f.Time) {
-				return nil, frame.ErrSurfaceUnavailable
-			}
-			desc, e := paired.Surface.Desc()
-			if e != nil || desc.Size != size {
-				return nil, frame.ErrSurfaceUnavailable
-			}
-			surface = paired.Surface
-		} else {
-			if f.Buffer == nil {
-				return nil, ErrUnsupported
-			}
-			pixels = f.Materialize().Buffer
-		}
-		p, e := h.generic.encode(ctx, s.Config, h.codec, size, f.Sequence, f.Time, pixels, surface, image.Rectangle{}, reset, limit-visualHeader, visualHeader)
+		p, e := s.encodeGenericHybrid(ctx, h, f, paired, size, image.Rectangle{}, reset, limit-visualHeader, visualHeader)
 		if e != nil {
 			return nil, e
 		}
@@ -566,6 +675,7 @@ func (s *Server) tryNativeContinuation(ctx context.Context, h *hybridState, p Ad
 }
 
 func (s *Server) nextVisual(ctx context.Context, h *hybridState, encoder *FrameEncoder, n negotiation) ([]byte, error) {
+	started := time.Now()
 	if !n.features.Has(FeatureHybridVisual) || s.Config.Hybrid == nil {
 		return nil, ErrUnsupported
 	}
@@ -573,7 +683,7 @@ func (s *Server) nextVisual(ctx context.Context, h *hybridState, encoder *FrameE
 	jpegNegotiated := n.features.Has(FeatureVisualRaster)
 	legacyVideo := !jpegNegotiated && h.codec == "" && (s.Config.VideoEncoder != nil || s.Config.CPUVideoEncoder != nil)
 	videoAvailable := h.codec != "" || legacyVideo
-	nativeVideo := h.codec != "" && s.Config.VideoNative || legacyVideo && s.Config.VideoEncoder != nil
+	nativeVideo := h.codec != "" && (s.Config.VideoNative || h.preferNative) || legacyVideo && s.Config.VideoEncoder != nil
 	// Trial exact encodes and lossy pictures do not advance the retained
 	// anchor. Only a committed exact reply updates the shared encoder.
 	enc := *encoder
@@ -585,7 +695,7 @@ func (s *Server) nextVisual(ctx context.Context, h *hybridState, encoder *FrameE
 		paired.Close()
 		paired = frame.SurfaceFrame{}
 		forceExact := h.nativeSkipped
-		if h.preview.congestion() == nil && p.NativeClassifier != nil && p.Region == nil && h.mode == VisualH264 && nativeVideo {
+		if h.preview.congestion() == nil && p.NativeClassifier != nil && p.Region == nil && h.mode == VisualH264 && nativeVideo && (h.codec == "" || h.generic.native) {
 			body, retry, exact, e := s.tryNativeContinuation(ctx, h, p, n)
 			if e != nil {
 				return nil, e
@@ -609,13 +719,13 @@ func (s *Server) nextVisual(ctx context.Context, h *hybridState, encoder *FrameE
 				paired = snapshot.TakeSurfaceFrame()
 			} else if h.codec != "" && ctx.Err() == nil {
 				// Read CPU pixels if the native acquisition disappears mid-session.
-				f, ch, err = h.preview.readPixels(ctx, s.Source)
-				forceExact = forceExact || h.mode != VisualRaster
+				f, ch, err = h.readPixels(ctx, s.Source, nativeVideo)
+				forceExact = forceExact || s.Config.VideoNative && h.mode != VisualRaster
 			}
 			// paired owns the transferred lease; every path releases it.
 
 		} else {
-			f, ch, err = h.preview.readPixels(ctx, s.Source)
+			f, ch, err = h.readPixels(ctx, s.Source, nativeVideo)
 		}
 		if err != nil {
 			return nil, err
@@ -630,7 +740,42 @@ func (s *Server) nextVisual(ctx context.Context, h *hybridState, encoder *FrameE
 		if bounds.Min != (image.Point{}) || bounds.Empty() || bounds.Dx() > 65535 || bounds.Dy() > 65535 {
 			return nil, ErrProtocol
 		}
+		if h.repair != nil {
+			if h.repair.startupProbe {
+				// The prefix has completed. Fast transport should get the
+				// entire exact frame, not stay at a tiny per-RTT chunk size.
+				// A slow writer now justifies bounded supersedable work.
+				h.repair.startupProbe = false
+				if budget := h.generic.rate.repairBudget(); budget > 0 {
+					h.repair.budget = min(budget, n.limit)
+				} else if f.Generation == h.repair.target.Generation && bounds == h.repair.target.Buffer.Bounds() {
+					h.repair.budget = n.limit
+					return h.nextRepairChunk(encoder, n), nil
+				}
+			}
+			if h.repair.stillCurrent(f, bounds) {
+				return h.nextRepairChunk(encoder, n), nil
+			}
+			// The old repair has not committed. The next visual can replace it
+			// using the unchanged exact base and previous presented source.
+			h.repair = nil
+			h.jpegFrames = 0
+		}
 		now := time.Now()
+		// The viewport emits a new generation on scale changes. A stationary
+		// source can recover full detail even while the link is still slow.
+		// A silent source wait must not postpone this until the next input.
+		rate := h.generic.rate
+		if rate != nil {
+			rate.resolutionSize = bounds.Size()
+		}
+		restore, scaleWait, scaleErr := rate.idleResolution(ctx, f.Sequence == h.seq)
+		if scaleErr != nil {
+			return nil, scaleErr
+		}
+		if restore {
+			continue
+		}
 		sameGeometry := h.previous.Buffer != nil && h.previous.Generation == f.Generation && h.previous.Buffer.Bounds() == bounds
 		idleExact := false
 		if !sameGeometry {
@@ -654,6 +799,9 @@ func (s *Server) nextVisual(ctx context.Context, h *hybridState, encoder *FrameE
 		}
 		lossy := h.mode == VisualH264 || h.mode == VisualRegion || h.mode == VisualRaster
 		repairAfter := h.lastVideo.Add(idleRepair)
+		if h.mode == VisualRegion {
+			repairAfter = h.lastMotion.Add(idleRepair)
+		}
 		repair := lossy && f.Sequence == h.seq && sameGeometry && (forceExact || idleExact || !now.Before(repairAfter))
 		if f.Sequence == h.seq && !sameGeometry {
 			return nil, ErrFrameBaseline
@@ -667,7 +815,7 @@ func (s *Server) nextVisual(ctx context.Context, h *hybridState, encoder *FrameE
 			if !known {
 				hints = nil
 			}
-			delta := h.planner.Plan(h.previous.Buffer, f.Buffer, hints, maxFrameRects, enc.EnableCopy, enc.EnableSparse)
+			delta := h.planner.PlanWithMotionHints(h.previous.Buffer, f.Buffer, hints, maxFrameRects, enc.EnableCopy, enc.EnableSparse, f.Motion.Since(h.previous.Sequence))
 			dirty, copies, repairs, planned = delta.Damage, delta.Copies, delta.Repairs, delta.Prepared
 			if dirty == nil {
 				dirty = []image.Rectangle{bounds}
@@ -688,15 +836,22 @@ func (s *Server) nextVisual(ctx context.Context, h *hybridState, encoder *FrameE
 				}
 			}
 		}
+		if h.resumeRefresh && f.Sequence == h.seq && !repair {
+			return wrapVisual(VisualUnchanged, []byte{0}, n.limit)
+		}
 		if f.Sequence == h.seq && !repair {
 			paired.Close()
 			paired = frame.SurfaceFrame{}
 			if lossy {
-				if err = waitVisualChange(ctx, ch, previewChanged, max(time.Nanosecond, time.Until(repairAfter))); err != nil {
+				delay := max(time.Nanosecond, time.Until(repairAfter))
+				if scaleWait > 0 {
+					delay = min(delay, scaleWait)
+				}
+				if err = waitVisualChange(ctx, ch, previewChanged, delay); err != nil {
 					return nil, err
 				}
 			} else {
-				if err = waitVisual(ctx, ch, 0); err != nil {
+				if err = waitVisual(ctx, ch, scaleWait); err != nil {
 					return nil, err
 				}
 			}
@@ -714,19 +869,42 @@ func (s *Server) nextVisual(ctx context.Context, h *hybridState, encoder *FrameE
 			copyArea += int64(m.Destination.Dx()) * int64(m.Destination.Dy())
 		}
 		scroll := copyArea >= area/2 && copyArea > 0
+		var motion image.Rectangle
 		var exactTrial []byte
 		restoreForROI := false
-		if n.features.Has(FeatureRegionVisual) && p.Region != nil && sameGeometry && !forceExact && !idleExact && !repair && !scroll && !now.Before(h.retryAfter) {
+		if p.Region != nil && sameGeometry && !forceExact && !idleExact && !repair && !scroll && !now.Before(h.retryAfter) {
 			rp := p.Region.normalized()
+			if h.mode != VisualRegion {
+				var candidate image.Rectangle
+				maxArea := float64(bounds.Dx()) * float64(bounds.Dy())
+				if n.features.Has(FeatureRegionVisual) && h.mode != VisualH264 {
+					candidate = roiCandidate(dirty, bounds, rp)
+				}
+				if !candidate.Empty() {
+					maxArea *= rp.MaxFraction
+				} else if videoAvailable && (fraction >= p.EnterFraction || h.mode == VisualH264 && fraction >= p.ExitFraction) {
+					candidate = bounds
+				}
+				motion = h.observeVideoMotion(now, started, candidate, maxArea)
+			}
 			var roi image.Rectangle
 			switch h.mode {
 			case VisualLossless, VisualRaster:
-				candidate := roiCandidate(dirty, bounds, rp)
-				if h.observeRegion(candidate, rp) {
-					roi = candidate
+				if n.features.Has(FeatureRegionVisual) {
+					if !motion.Empty() && motion != bounds {
+						roi = motion
+					} else if candidate := contentROICandidate(f.Buffer, dirty, bounds, rp); h.observeRegion(candidate, rp) {
+						roi = candidate
+					}
 				}
 			case VisualRegion:
-				if float64(dirtyInRegion(dirty, h.region)) >= rp.ExitFraction*float64(int64(h.region.Dx())*int64(h.region.Dy())) {
+				changed := dirtyInRegion(dirty, h.region)
+				threshold := rp.ExitFraction * float64(h.region.Dx()) * float64(h.region.Dy())
+				if float64(changed) >= threshold {
+					h.lastMotion = now
+				}
+				// Give quiet frames time to recover unless motion moved outside the ROI.
+				if now.Before(h.lastMotion.Add(idleRepair)) && (changed > 0 || float64(area) < threshold) {
 					roi = h.region
 				}
 			}
@@ -743,6 +921,10 @@ func (s *Server) nextVisual(ctx context.Context, h *hybridState, encoder *FrameE
 				}
 				body, e := s.prepareRegion(ctx, h, enc, f, paired, dirty, roi, n.limit)
 				if e == nil && (len(exactTrial) == 0 || float64(len(body)) <= (1-rp.MinSavings)*float64(len(exactTrial)+visualHeader)) {
+					if h.mode != VisualRegion {
+						h.lastMotion = now
+						h.motionFrames = 0
+					}
 					h.setRegion(f, roi)
 					h.jpegFrames = 0
 					h.exactBase = frame.PixelFrame{}
@@ -759,6 +941,7 @@ func (s *Server) nextVisual(ctx context.Context, h *hybridState, encoder *FrameE
 			}
 		} else {
 			h.resetRegionCandidate()
+			h.motionFrames = 0
 		}
 		active := h.mode == VisualH264
 		backingOff := now.Before(h.retryAfter)
@@ -773,6 +956,11 @@ func (s *Server) nextVisual(ctx context.Context, h *hybridState, encoder *FrameE
 			wantVideo = h.dense == p.EnterFrames
 		default:
 			h.dense = 0
+		}
+		// Brief changes to structured content do not start full-frame video.
+		mixedVideoBlocked := wantVideo && p.Region != nil && motion != bounds && !videoContentEligible(f.Buffer, bounds)
+		if mixedVideoBlocked {
+			wantVideo = false
 		}
 		if wantVideo && !backingOff {
 			body, e := s.prepareHybridVideo(ctx, h, f, paired, n.limit)
@@ -856,23 +1044,35 @@ func (s *Server) nextVisual(ctx context.Context, h *hybridState, encoder *FrameE
 		if err != nil {
 			return nil, fmt.Errorf("session: exact visual repair: %w", err)
 		}
-		jpegAllowed := n.features.Has(FeatureVisualRaster) && (!videoAvailable || now.Before(h.retryAfter))
-		if jpegAllowed && h.mode != VisualRaster && sameGeometry && !repair && !forceExact && !idleExact {
+		jpegAllowed := n.features.Has(FeatureVisualRaster) && (!videoAvailable || now.Before(h.retryAfter) || p.Region != nil)
+		canUseTiles := h.mode == VisualLossless || active && n.features.Has(FeatureRasterAfterVideo)
+		if jpegAllowed && canUseTiles && sameGeometry && !repair && !forceExact && !idleExact {
 			budget := h.generic.rate.jpegEntryBudget()
 			normalEntry := h.observeJPEGEntry(len(payload))
+			if h.generic.rate != nil && h.generic.rate.delivery.canSustain(len(payload), now, h.generic.rate.targetPictureLatency) {
+				normalEntry = false
+			}
 			// Two completed, substantive writes already established pressure.
 			// Avoid waiting for three more late frames; probe the next expensive
 			// update. Cheap scroll/copy updates stay exact; a verified move
 			// with a disproportionately costly repair may still be probed.
 			latencyEntry := budget < normalJPEGEntryBytes && len(payload) > budget && (!scroll || len(payload) > 4*budget) && !now.Before(h.jpegProbeAfter)
-			if normalEntry || latencyEntry {
-				if out, e := prepareRasterQuality(f, h.previous.Buffer, dirty, n.limit, h.generic.rate.jpegQuality(s.Config.JPEGQuality)); e == nil && len(out) != 0 && (normalEntry || len(out)*8 <= (len(payload)+visualHeader)*7) {
-					h.latencyJPEG = !normalEntry
+			// A latency-oriented session must not require an already-stalled
+			// frame to discover that a large photographic change can be sent
+			// much smaller. Probe the first expensive non-scroll update, but
+			// require a substantial saving and keep structured tiles exact.
+			// Clear/exact sessions with no latency objective retain the normal
+			// sustained-motion threshold.
+			earlyEntry := h.generic.rate != nil && h.generic.rate.proactiveLatency && !scroll &&
+				len(payload) > normalJPEGEntryBytes && !now.Before(h.jpegProbeAfter)
+			if normalEntry || latencyEntry || earlyEntry {
+				if out, e := prepareRasterQuality(f, h.previous.Buffer, dirty, n.limit, h.generic.rate.jpegQuality(s.Config.JPEGQuality)); e == nil && len(out) != 0 && (normalEntry || latencyEntry && len(out)*8 <= (len(payload)+visualHeader)*7 || earlyEntry && len(out)*2 <= len(payload)+visualHeader) {
+					h.latencyJPEG = !normalEntry && !earlyEntry
 					h.jpegFrames = 0
 					h.mode, h.seq, h.previous, h.lastVideo = VisualRaster, f.Sequence, f, time.Now()
 					return out, nil
 				}
-				if latencyEntry {
+				if latencyEntry || earlyEntry {
 					// Don't encode a second time on every frame when the source
 					// is already efficiently represented by the exact codec.
 					h.jpegProbeAfter = now.Add(250 * time.Millisecond)
@@ -881,20 +1081,26 @@ func (s *Server) nextVisual(ctx context.Context, h *hybridState, encoder *FrameE
 		} else {
 			h.jpegFrames = 0
 		}
+		// One exact calibration prefix for a large dense change. The
+		// client never paints incomplete pixels. It works over any reliable
+		// stream even without optional preview/control lanes. A bound preview
+		// lane already supplies interruption-independent visibility; do not
+		// split its initial exact transaction into extra round trips.
+		if h.preview == nil && !lossy && jpegAllowed && sameGeometry && !scroll && !forceExact &&
+			n.features.Has(FeatureRepairChunks) && len(payload) > normalJPEGEntryBytes &&
+			h.generic.rate.repairBudget() == 0 && h.generic.rate.initialExactProbe() {
+			h.repair = &repairTransfer{target: f, packet: payload, budget: 48 << 10, startupProbe: true}
+			return h.nextRepairChunk(encoder, n), nil
+		}
+		if budget := h.generic.rate.repairBudget(); lossy && sameGeometry && n.features.Has(FeatureRepairChunks) && budget > repairChunkHeader && len(payload) > budget*2 {
+			h.repair = &repairTransfer{target: f, packet: payload, budget: min(budget, n.limit)}
+			return h.nextRepairChunk(encoder, n), nil
+		}
 		out, err := wrapVisual(VisualLossless, payload, n.limit)
 		if err != nil {
 			return nil, err
 		}
-		if n.features.Has(FeatureFrameAnchor) {
-			encoder.commitAnchor(f, payload)
-		}
-		h.mode, h.seq, h.previous = VisualLossless, f.Sequence, f
-		h.latencyJPEG = false
-		h.nativeSkipped = false
-		if n.features.Has(FeatureRetainedExact) {
-			h.exactBase = f
-		}
-		h.region = image.Rectangle{}
+		h.commitExact(encoder, n, f, payload)
 		return out, nil
 	}
 }
@@ -911,4 +1117,28 @@ func (h *hybridState) observeJPEGEntry(exactBytes int) bool {
 	}
 	h.jpegFrames = 0
 	return true
+}
+
+// Publication commits only after the final chunk is selected by the single
+// picture writer. No later message can overtake it on the reliable lane.
+func (h *hybridState) commitExact(encoder *FrameEncoder, n negotiation, f frame.PixelFrame, payload []byte) {
+	if n.features.Has(FeatureFrameAnchor) {
+		encoder.commitAnchor(f, payload)
+	}
+	h.mode, h.seq, h.previous = VisualLossless, f.Sequence, f
+	h.latencyJPEG = false
+	h.nativeSkipped = false
+	if n.features.Has(FeatureRetainedExact) {
+		h.exactBase = f
+	}
+	h.region = image.Rectangle{}
+}
+
+func (h *hybridState) nextRepairChunk(encoder *FrameEncoder, n negotiation) []byte {
+	out, complete := h.repair.next()
+	if complete {
+		h.commitExact(encoder, n, h.repair.target, h.repair.packet)
+		h.repair = nil
+	}
+	return out
 }

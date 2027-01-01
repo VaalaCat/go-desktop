@@ -209,7 +209,9 @@ func TestHostVisualCredit(t *testing.T) {
 				var jpeg *jpegCreditSource
 				if tc.after == native.VisualRaster {
 					jpeg = newJPEGCreditSource(t)
-					peer = serveHostPeer(t, 1<<20, jpeg, native.ServerConfig{Hybrid: &native.AdaptiveVideoPolicy{}, AllowJPEG: true})
+					// This test pins the capture credit independently of pacing;
+					// a real paced virtual-time host test follows below.
+					peer = serveHostPeer(t, 1<<20, jpeg, native.ServerConfig{Hybrid: &native.AdaptiveVideoPolicy{}, AllowJPEG: true, DisablePacing: true})
 					count = &jpeg.reads
 					opt.AllowJPEG = true
 				} else {
@@ -347,4 +349,56 @@ func TestVisualCopyRetainsPendingOverlayClear(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Exercise the actual foreign-host queue and default adaptive policy, not
+// just net.Conn. Advance synthetic time only when both transport queues are
+// quiet, so the paced worker can wake without distorting queue throughput.
+func TestHostDefaultAdaptivePacing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		src := newJPEGCreditSource(t)
+		peer := serveHostPeer(t, 1<<20, src, native.ServerConfig{AllowJPEG: true})
+		c, e := NewExtendedClient(1<<20, 1<<19, true, HybridClient, Options{AllowJPEG: true})
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer c.Close()
+		take := func() native.VisualUpdate {
+			t.Helper()
+			pumpHost(t, peer, c, func() bool {
+				synctest.Wait()
+				if _, ok := c.VisualInfo(); ok {
+					return true
+				}
+				_, a, _ := peer.State()
+				_, b, _ := c.State()
+				if a.OutputReady+b.OutputReady == 0 {
+					time.Sleep(time.Millisecond)
+				}
+				return false
+			})
+			v, e := c.TakeVisual()
+			if e != nil {
+				t.Fatal(e)
+			}
+			return v
+		}
+		var seq uint64
+		for i := 0; i < 8; i++ {
+			v := take()
+			if v.Sequence() < seq || i == 0 && v.Sequence() != 1 {
+				t.Fatal("wrong visual sequence", v.Sequence(), seq)
+			}
+			seq = v.Sequence()
+			// Interactive pacing can supersede an incomplete exact
+			// calibration frame, but must converge to the latest source.
+			if seq == 5 && v.Mode == native.VisualLossless {
+				if !bytes.Equal(v.Frame.Buffer.Pix, src.frames[4].Buffer.Pix) {
+					t.Fatal("bad final reference")
+				}
+				return
+			}
+		}
+		t.Fatal("adaptive host did not converge to exact final frame")
+	})
 }

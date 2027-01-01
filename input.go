@@ -175,6 +175,36 @@ func (s *Session) Drag(ctx context.Context, from, to image.Point, button Button)
 	})
 }
 
+// ScrollCapabilities reports the target's native precision units.
+func (s *Session) ScrollCapabilities() desktop.ScrollUnit {
+	return desktop.ScrollCapabilities(s.view)
+}
+
+// ScrollPrecise sends explicit signed native scroll deltas (right/down).
+// Unsupported units are rejected instead of approximating them as wheel steps.
+func (s *Session) ScrollPrecise(ctx context.Context, x, y int, unit desktop.ScrollUnit, dx, dy int32, end bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inputLocked(ctx, func() error {
+		e := desktop.ScrollEvent(image.Pt(x, y), unit, dx, dy)
+		e.ScrollEnd = end
+		if err := e.ValidateScroll(); err != nil {
+			return err
+		}
+		if !desktop.ScrollCapabilities(s.view).Has(unit) {
+			return desktop.ErrUnsupportedInput
+		}
+		if err := s.validatePoints(ctx, e.Position); err != nil {
+			return err
+		}
+		sink, ok := s.view.(desktop.InputSink)
+		if !ok {
+			return desktop.ErrUnsupportedInput
+		}
+		return sink.Input(ctx, e)
+	})
+}
+
 // Scroll uses bounded signed step counts: positive vertical is up, positive
 // horizontal right. Each pulse is followed by release (no hidden repeat).
 func (s *Session) Scroll(ctx context.Context, x, y, vertical, horizontal int) error {
@@ -186,6 +216,11 @@ func (s *Session) Scroll(ctx context.Context, x, y, vertical, horizontal int) er
 	return s.inputLocked(ctx, func() error {
 		if e := s.validatePoints(ctx, image.Pt(x, y)); e != nil {
 			return e
+		}
+		if (vertical != 0 || horizontal != 0) && vertical >= -273 && vertical <= 273 && horizontal >= -273 && horizontal <= 273 && desktop.ScrollCapabilities(s.view).Has(desktop.ScrollWheel120) {
+			if sink, ok := s.view.(desktop.InputSink); ok {
+				return sink.Input(ctx, desktop.ScrollEvent(image.Pt(x, y), desktop.ScrollWheel120, int32(horizontal*120), int32(-vertical*120)))
+			}
 		}
 		for _, axis := range []struct {
 			n        int

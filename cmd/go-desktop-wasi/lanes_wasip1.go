@@ -21,7 +21,7 @@ func laneOptions(flags, picture, preview uint32) native.Options {
 	return opt
 }
 func validLanes(capacity, max, trusted, flags, picture, preview uint32) bool {
-	return capacity <= queue.MaxCapacity && max <= 16*1024*1024 && trusted == 1 && flags <= 63 && picture <= queue.MaxCapacity && preview <= queue.MaxDatagramCapacity && len(sessions) < 8
+	return capacity <= queue.MaxCapacity && max <= 16*1024*1024 && trusted == 1 && flags <= 255 && picture <= queue.MaxCapacity && preview <= queue.MaxDatagramCapacity && len(sessions) < 8
 }
 
 //go:wasmexport gd_native_lane_client_create

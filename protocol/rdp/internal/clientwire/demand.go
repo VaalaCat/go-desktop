@@ -25,6 +25,7 @@ func (c *Client) applyDemandActiveCapabilities(b []byte) error {
 	n := int(le.Uint16(b))
 	b = b[4:]
 	var width, height uint16
+	var horizontalWheel, inputSeen bool
 	var rc rail.Capabilities
 	for i := 0; i < n; i++ {
 		if len(b) < 4 {
@@ -45,6 +46,12 @@ func (c *Client) applyDemandActiveCapabilities(b []byte) error {
 			if width == 0 || height == 0 || int64(width)*int64(height) > frame.DefaultMaxPixels {
 				return bad
 			}
+		case 13: // TS_INPUT_CAPABILITYSET
+			if len(payload) < 2 || inputSeen {
+				return bad
+			}
+			inputSeen = true
+			horizontalWheel = le.Uint16(payload)&0x0100 != 0
 		case rail.CapabilityRemotePrograms, rail.CapabilityWindow:
 			if c.rail != nil {
 				if e := rc.Parse(typ, payload); e != nil {
@@ -63,5 +70,6 @@ func (c *Client) applyDemandActiveCapabilities(b []byte) error {
 		c.rail.caps = rc
 	}
 	c.width, c.height = width, height
+	c.hwheel.Store(horizontalWheel)
 	return nil
 }

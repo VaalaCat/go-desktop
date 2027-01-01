@@ -129,7 +129,7 @@ func TestRealRDPAVC444Server(t *testing.T) {
 				TLSConfig: tlsCfg, Authorize: func(context.Context, *yard.ConnInfo) error { return nil },
 				Open:           func(context.Context, *yard.ConnInfo) (desktop.Desktop, error) { return mem, nil },
 				PreferAVC444V2: tc.v2,
-				AVC444Encoder: func(_ context.Context, got image.Point) (h264.YCbCrEncoder, error) {
+				FullVideo:      true, AVC444Encoder: func(_ context.Context, got image.Point) (h264.YCbCrEncoder, error) {
 					factories.Add(1)
 					if got != size {
 						return nil, fmt.Errorf("negotiated wrong mode/geometry: %v want %v", got, size)
@@ -161,7 +161,7 @@ func TestRealRDPAVC444Server(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			cfg := client.ClientConfig{Username: "fixture", Password: "test", CertificateFingerprint: pin, Width: 301, Height: 179, EnableGFX: true}
+			cfg := client.ClientConfig{Username: "fixture", Password: "test", CertificateFingerprint: pin, Width: 301, Height: 179}
 			if tc.peer {
 				cfg.H264Decoder = func(context.Context) (h264.YCbCrDecoder, error) { return &planarOracleDecoder{tool, size}, nil }
 			}

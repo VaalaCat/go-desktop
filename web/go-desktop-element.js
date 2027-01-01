@@ -1198,6 +1198,7 @@ function mountViewer(host, root, signal, translateStatic = bindStaticLabels(root
     sendPenEvent: event => viewer.sendPenEvent(event), sendPhysicalKey: (usage, down) => viewer.sendPhysicalKey(usage, down),
     sendKey: (key, down) => viewer.sendKey(key, down), typeText: text => viewer.typeText(text),
     sendPointer: (x, y, buttons, wheel) => viewer.sendPointer(x, y, buttons, wheel),
+    sendScroll: (...args) => viewer.sendScroll(...args),
     sendClipboardContent: content => canInput() && viewer.sendClipboardContent(content),
     setColorDepth: depth => viewer.setColorDepth(depth),
     setOutputSize: (...args) => viewer.setOutputSize(...args),
@@ -1267,6 +1268,7 @@ export class GoDesktopViewerElement extends HTMLElement {
   sendKey(key, down) { return this.#mountedUI().sendKey(key, down); }
   typeText(text) { return this.#mountedUI().typeText(text); }
   sendPointer(x, y, buttons, wheel) { return this.#mountedUI().sendPointer(x, y, buttons, wheel); }
+  sendScroll(x,y,unit,dx,dy,end=false) {return this.#mountedUI().sendScroll(x,y,unit,dx,dy,end);}
   sendClipboardContent(content) { return this.#mountedUI().sendClipboardContent(content); }
   async setOutputSize(percent, width, height) { return this.#mountedUI().setOutputSize(percent, width, height); }
   async setCodecs(codecs) { return this.#mountedUI().setCodecs(codecs); }

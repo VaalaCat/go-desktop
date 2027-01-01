@@ -76,6 +76,15 @@ int32_t gd_native_input_png_copy(uint32_t handle,uint32_t ptr,uint32_t capacity)
 #define GD_INPUT_KIND_CLIPBOARD 3
 #define GD_INPUT_KIND_PHYSICAL_KEY 4 /* HID usage in GD_INPUT_KEYSYM */
 #define GD_INPUT_KIND_TEXT 5 /* UTF-8 via gd_input_text_copy */
+#define GD_INPUT_KIND_SCROLL 8
+#define GD_SCROLL_PIXELS 1
+#define GD_SCROLL_WHEEL120 2
+#define GD_NATIVE_SCROLL_PIXELS_FLAG 64
+#define GD_NATIVE_SCROLL_WHEEL120_FLAG 128
+uint32_t gd_native_scroll_units(uint32_t handle);
+int32_t gd_native_send_scroll(uint32_t handle,uint32_t x,uint32_t y,uint32_t unit,int32_t dx,int32_t dy,uint32_t frame_width,uint32_t frame_height,uint32_t end);
+/* Call after gd_next_input returns kind 8: 24-byte LE unit,dx,dy,end(u8+pad),width,height. */
+int32_t gd_native_last_scroll(uint32_t handle,uint32_t ptr);
 int32_t gd_cursor_info(uint32_t handle,uint32_t info_ptr); /* 40 bytes: 1 ready, 0 absent */
 int32_t gd_cursor_copy_snapshot(uint32_t handle,uint32_t ptr,uint32_t len,uint32_t info_ptr);
 int32_t gd_publish_cursor(uint32_t handle,uint32_t ptr,uint32_t len,uint32_t width,uint32_t height,uint32_t x,uint32_t y,uint32_t hotspot_x,uint32_t hotspot_y,uint32_t visible);
@@ -171,6 +180,10 @@ uint32_t gd_native_region_client_create_with_codecs(uint32_t capacity,uint32_t m
 #define GD_CODEC_META_RESERVED 28
 int32_t gd_native_video_copy_v2(uint32_t id,uint32_t dst,uint32_t capacity,uint32_t meta);
 int32_t gd_native_visual_copy_v3(uint32_t id,uint32_t dst,uint32_t capacity,uint32_t meta);
+/* Token of last consumed reliable visual, or zero for preview/unavailable.
+ * Report stage 2 after draw submission, 3 after actual presentation. */
+uint32_t gd_native_visual_delivery_id(uint32_t id);
+int32_t gd_native_report_presentation(uint32_t id,uint32_t delivery_id,uint32_t stage);
 
 /* P25 optional extensions (no new mandatory ABI). Explicitly opt in to
  * remote file clipboard, semantic tree/actions or virtual output controls.

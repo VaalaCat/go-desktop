@@ -43,7 +43,7 @@
       pending: { control: [], picture: [] }, preview: [], queued: 0, ended: new Set(), ending: new Set(),
       maxPixels: options.maxPixels, maxQueuedBytes: options.maxQueuedBytes, videoDecodeTimeoutMs: options.videoDecodeTimeoutMs,
       inputs: [], contacts: new Map(), out: new Uint8Array(65536), visual: null, frame: 0,
-      sequence: "", sentBytes: 0, receivedBytes: 0, forwardTouchPressure: options.forwardTouchPressure, codecTimestamp: 0, previewDecodes: new Set(),
+      sequence: "", sentBytes: 0, receivedBytes: 0, forwardTouchPressure: options.forwardTouchPressure, codecTimestamp: 0, previewDecodes: new Set(), previewPending: [], previewPendingBytes: 0, previewActive: 0,
     };
     try {
       const api = await loadSDK(options).catch(error => {
@@ -63,7 +63,7 @@
         const selected = options.codecs === "none" ? [] : options.codecs === "auto" ? supported : supported.filter(codec => options.codecs.includes(codec));
         run.codecs = selected;
         run.handle = api.createNativeLaneClient(options.capacity, options.maxPixels, true,
-          Number(options.cursor) | (options.clipboard ? 2 : 0) | (options.enableInput ? 4 : 0) | 8 | 16 | 32,
+          Number(options.cursor) | (options.clipboard ? 2 : 0) | (options.enableInput ? 4 : 0) | 8 | 16 | 32 | (selected.length ? 256 : 0),
           3, selected, options.extensions ?? 31, options.timeoutMs,
           run.lanes.includes("picture") ? options.pictureCapacity : 0, run.lanes.includes("preview") ? 8192 : 0, 8, 256 * 1024,
           ...(options.initialColorDepth ? [options.initialColorDepth] : []));
@@ -103,9 +103,12 @@
       let more = false, congested = false;
       // 1. 按 lane 交付输入，保留可靠路上未接受的尾部。
       for (const lane of run.lanes) {
+        if (run.ended.has(lane)) continue;
         const id = laneIDs[lane];
-        if (id === 2) {
+        if (lane === "preview") {
           for (const data of run.preview.splice(0)) api.feedNativeLane(handle, id, data);
+          if (run.ending.has(lane)) closePreview(run);
+          continue;
         } else {
           const queue = run.pending[lane];
           let fed = 0;
@@ -119,7 +122,7 @@
           }
           more ||= fed === 32 && queue.length > 0;
         }
-        if (run.ending.has(lane) && !(id === 2 ? run.preview.length : run.pending[lane].length)) {
+        if (run.ending.has(lane) && !run.pending[lane].length) {
           if (run.native) api.endNativeLane(handle, id);
           else api.endInput(handle);
           run.ending.delete(lane);
@@ -137,6 +140,7 @@
       if (state.status === 2 && !run.transportClosed) {
         if (run.capabilities === undefined) {
           run.capabilities = run.native ? api.desktopCapabilities(handle) : 0;
+          if (run.lanes.includes("preview") && !has(run.capabilities, 46)) closePreview(run);
           emit(run, { kind: "ready", capabilities: run.capabilities, extensionFeatures: run.native ? api.nativeExtensionFeatures?.(handle) ?? 0 : 0,
             ...sdkVersions(api) });
         }
@@ -155,10 +159,14 @@
           else {
             const visual = api.nextVisual(handle);
             if (visual) {
+              if (!run.firstVisual && !visual.isPreviewOnly) {
+                run.firstVisual = true;
+                if (visual.receiveAgeMs !== undefined) emit(run, { kind: "first-visual", receivedAt: performance.timeOrigin + performance.now() - visual.receiveAgeMs });
+              }
               run.visual = visual;
               void draw(run, visual).catch(error => fail(run, error)).finally(() => {
                 run.visual = null;
-                if (session === run && context) schedule(run);
+                if (session === run && (context || visual.isPreviewOnly || visual.unchanged)) schedule(run);
               });
             }
           }
@@ -167,6 +175,10 @@
       // 3. 把各 lane 的响应发回传输。
       for (const lane of run.lanes) {
         if (run.transportClosed || run.ended.has(lane)) continue;
+        if (lane === "preview" && api.nativeLaneState(handle, laneIDs.preview)?.closed) {
+          closePreview(run);
+          continue;
+        }
         let drained = 0;
         for (; drained < 16; drained++) {
           const available = run.transport?.availableSendBytes(lane) ?? run.out.length;
@@ -179,7 +191,10 @@
           }
           const out = available < run.out.length ? run.out.subarray(0, available) : run.out;
           const count = run.native ? api.drainNativeLane(handle, laneIDs[lane], out) : api.drain(handle, out);
-          if (count < 0) throw errorInfo("Desktop output stream closed", "session-closed");
+          if (count < 0) {
+            if (lane === "preview" && count === -1) { closePreview(run); break; }
+            throw errorInfo("Desktop output stream closed", "session-closed");
+          }
           if (!count) break;
           if (run.transport) {
             run.transport.send(lane, run.out.subarray(0, count));
@@ -300,7 +315,9 @@
     return result;
   }
 
-  function displayed(run, { sequence, width, height }) {
+  function displayed(run, { sequence, width, height, deliveryID }) {
+    // Canvas calls report a submitted draw, not monitor scanout.
+    if (deliveryID) run.api.reportNativePresentation?.(run.handle, deliveryID, 2);
     if (run.displayedWidth !== width || run.displayedHeight !== height) {
       invalidateGeometry(run);
       run.displayedWidth = width;
@@ -522,6 +539,11 @@
   // 顺序解码本次可靠画面的所有图块，然后一次提交给主线程。
   async function draw(run, visual) {
     const { width, height, rects, video } = visual;
+    if (visual.unchanged) {
+      emit(run, { kind: "visual-confirmed", resumeID: visual.resumeID });
+      if (!context) schedule(run);
+      return;
+    }
     if (visual.isPreviewOnly) { updatePreview(run, visual); return; }
     const tiles = [], transfer = [];
     let committed = false;
@@ -545,13 +567,13 @@
       const encoding = video ? `${partial ? "Hybrid " : ""}${{ h264: "H.264", h265: "H.265", av1: "AV1", vp8: "VP8", vp9: "VP9" }[video.codec]}${partial ? " + Exact" : ""}`
         : rects.some(rect => rect.kind === "jpeg") ? "JPEG" : "Exact";
       const frame = { kind: "frame", width, height, encoding, videoMode: video ? partial ? "region" : "full" : "none",
-        full: visual.isFullFrame, sequence: ++run.frame, rectCount: tiles.length };
+        full: visual.isFullFrame, sequence: ++run.frame, rectCount: tiles.length, resumeID: visual.resumeID };
       if (context) {
         paintFrame(width, height, frame.full, tiles);
         displayed(run, visual);
         emit(run, frame);
       } else {
-        run.awaitingFrame = { serial: frame.sequence, sequence: visual.sequence, width, height };
+        run.awaitingFrame = { serial: frame.sequence, sequence: visual.sequence, deliveryID: visual.deliveryID, width, height };
         emit(run, { ...frame, tiles }, transfer);
         committed = true;
       }
@@ -563,34 +585,83 @@
   function updatePreview(run, visual) {
     const { width, height, preview } = visual;
     if (width !== run.width || height !== run.height) return;
-    const reset = visual.isFullFrame || preview?.reset;
-    const clear = [...(preview?.clear ?? []), ...(visual.isPreviewOnly ? [] : visual.rects), ...(visual.video ? [visual.video.region] : [])]
+    // The SDK owns overlay sequence ordering. A reliable rect (even an
+    // entire exact frame) may be older than an already displayed preview.
+    // Only SDK-confirmed clears and geometry/grid resets may erase it.
+    const reset = !!preview?.reset;
+    const clear = [...(preview?.clear ?? [])]
       .map(({ x, y, width, height }) => ({ x, y, width, height }));
-    if (reset) run.previewDecodes.clear();
+    const resize = previewContext && (previewCanvas.width !== width || previewCanvas.height !== height);
+    if (reset || resize) {
+      run.previewDecodes.clear();
+      run.previewPending = [];
+      run.previewPendingBytes = 0;
+    }
     if (previewContext) {
-      if (previewCanvas.width !== width || previewCanvas.height !== height) {
+      if (resize) {
         previewCanvas.width = width;
         previewCanvas.height = height;
       }
       if (reset) previewContext.clearRect(0, 0, width, height);
       else for (const rect of clear) previewContext.clearRect(rect.x, rect.y, rect.width, rect.height);
     } else if (reset || clear.length) emit(run, { kind: "preview-clear", reset, clear });
-    for (const rect of [...clear, ...(preview?.rects ?? [])]) {
+    const overlaps = (a,b) => a.x < b.x+b.width && b.x < a.x+a.width &&
+      a.y < b.y+b.height && b.y < a.y+a.height;
+    const incoming = [...clear, ...(preview?.rects ?? [])];
+    for (const rect of incoming) {
       for (const pending of run.previewDecodes) {
-        if (rect.x < pending.x + pending.width && pending.x < rect.x + rect.width &&
-            rect.y < pending.y + pending.height && pending.y < rect.y + rect.height) run.previewDecodes.delete(pending);
+        if (overlaps(rect,pending)) run.previewDecodes.delete(pending);
       }
     }
-    for (const { data, ...rect } of preview?.rects ?? []) {
-      if (run.previewDecodes.size >= 32) break;
+    if (incoming.length && run.previewPending.length) {
+      const key=r=>`${r.x},${r.y},${r.width},${r.height}`;
+      const replaced=new Set(incoming.map(key));
+      run.previewPending = run.previewPending.filter(entry => {
+        if (!replaced.has(key(entry.rect))) return true;
+        run.previewPendingBytes -= entry.data.byteLength;
+        return false;
+      });
+    }
+    // Keep the latest independently coded cells instead of silently dropping
+    // all cells after the first 32. Bound memory and real decode concurrency;
+    // exact text tiles precede photographic preview when the decoder is busy.
+    const tiles = [...(preview?.rects ?? [])].sort((a,b) => Number(b.kind==="png")-Number(a.kind==="png"));
+    for (const {data,kind,...rect} of tiles) {
+      if (kind !== "jpeg" && kind !== "png") continue;
+      if ((run.previewPendingBytes+data.byteLength>512*1024 || run.previewPending.length>=4096) && kind==="png") {
+        // Supersede older unstarted motion tiles before refusing exact UI.
+        while (run.previewPendingBytes+data.byteLength>512*1024 || run.previewPending.length>=4096) {
+          const index=run.previewPending.findIndex(entry=>entry.kind==="jpeg");
+          if(index<0) break;
+          run.previewPendingBytes-=run.previewPending[index].data.byteLength;
+          run.previewPending.splice(index,1);
+        }
+      }
+      if(run.previewPendingBytes+data.byteLength>512*1024 || run.previewPending.length>=4096) continue;
+      run.previewPending.push({rect,kind,data});
+      run.previewPendingBytes += data.byteLength;
+    }
+    pumpPreview(run);
+  }
+
+  function pumpPreview(run) {
+    if(session!==run) return;
+    while(run.previewActive<8 && run.previewPending.length) {
+      const exact=run.previewPending.findIndex(entry=>entry.kind==="png");
+      const {data,kind,rect}=run.previewPending.splice(exact>=0?exact:0,1)[0];
+      run.previewPendingBytes -= data.byteLength;
       run.previewDecodes.add(rect);
-      void createImageBitmap(new Blob([data], { type: "image/jpeg" })).then(image => {
+      run.previewActive++;
+      void createImageBitmap(new Blob([data], { type: kind === "png" ? "image/png" : "image/jpeg" })).then(image => {
         if (run.previewDecodes.delete(rect) && session === run) {
           if (!previewContext) { emit(run, { kind: "preview", rect, image }, [image]); return; }
           try { previewContext.drawImage(image, rect.x, rect.y, rect.width, rect.height); }
           finally { image.close(); }
         } else image.close();
-      }, () => run.previewDecodes.delete(rect));
+      }, () => run.previewDecodes.delete(rect)).finally(()=>{
+        run.previewActive--;
+        pumpPreview(run);
+      });
     }
   }
 
@@ -636,6 +707,7 @@
     if (!session) return;
     const run = session;
     session = undefined;
+    run.previewDecodes.clear(); run.previewPending = []; run.previewPendingBytes = 0;
     clearTimeout(run.congestionTimer);
     run.transport?.close();
     run.videoOutput?.reject(errorInfo("Video decoder closed", "closed"));
@@ -658,6 +730,17 @@
       if (run.queued > run.maxQueuedBytes) { fail(run, errorInfo("Desktop receive queue is full", "backpressure")); return; }
       run.pending[lane].push(data);
     }
+  }
+
+  // 小图关闭只结束这一条可丢通道；主流仍接收画面和输入。
+  function closePreview(run) {
+    if (run.ended.has("preview")) return;
+    run.ended.add("preview");
+    run.ending.delete("preview");
+    run.preview.length = 0;
+    run.api.endNativeLane(run.handle, laneIDs.preview);
+    if (run.transport) run.transport.closePreview();
+    else emit(run, { kind: "preview-closed" });
   }
 
   function endLanes(run, reason, lane) {

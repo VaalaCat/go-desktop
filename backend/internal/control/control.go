@@ -192,15 +192,18 @@ func (c *Controller) releaseButtons(ctx context.Context) error {
 	c.wheels = 0
 	return errors.Join(errs...)
 }
-func (c *Controller) pointer(ctx context.Context, e desktop.Event) error {
+func (c *Controller) mapPosition(ctx context.Context, position image.Point) (image.Point, error) {
 	g, err := c.layout()
 	if err != nil || !g.Valid() || math.Abs(g.Rotation) > 0.001 || math.Abs(g.W-c.initial.W) > 0.01 || math.Abs(g.H-c.initial.H) > 0.01 {
 		if err == nil {
 			err = fmt.Errorf("desktop control: display Geometry changed; reopen capture before injecting input")
 		}
-		return errors.Join(err, c.releaseButtons(ctx))
+		return image.Point{}, errors.Join(err, c.releaseButtons(ctx))
 	}
-	p, err := mapPoint(e.Position, c.size, g)
+	return mapPoint(position, c.size, g)
+}
+func (c *Controller) pointer(ctx context.Context, e desktop.Event) error {
+	p, err := c.mapPosition(ctx, e.Position)
 	if err != nil {
 		return err
 	}
@@ -262,6 +265,8 @@ func (c *Controller) Input(ctx context.Context, e desktop.Event) error {
 		return c.key(ctx, e)
 	case desktop.Pointer:
 		return c.pointer(ctx, e)
+	case desktop.Scroll:
+		return c.scroll(ctx, e)
 	default:
 		return desktop.ErrUnsupportedInput
 	}
@@ -383,4 +388,34 @@ func (c *Controller) TypeText(ctx context.Context, text string) error {
 		return nil
 	}
 	return c.driver.Text(ctx, text)
+}
+
+type scrollDriver interface {
+	desktop.ScrollDevice
+	PreciseScroll(context.Context, desktop.Event) error
+}
+
+func (c *Controller) ScrollCapabilities() desktop.ScrollUnit {
+	return desktop.ScrollCapabilities(c.driver)
+}
+
+func (c *Controller) scroll(ctx context.Context, e desktop.Event) error {
+	if err := e.ValidateScroll(); err != nil {
+		return err
+	}
+	d, ok := c.driver.(scrollDriver)
+	if !ok || !d.ScrollCapabilities().Has(e.ScrollUnit) {
+		return desktop.ErrUnsupportedInput
+	}
+	p, err := c.mapPosition(ctx, e.Position)
+	if err != nil {
+		return err
+	}
+	if e.ScrollX != 0 || e.ScrollY != 0 {
+		if err := c.driver.Move(ctx, p); err != nil {
+			return err
+		}
+	}
+	e.Position = p
+	return d.PreciseScroll(ctx, e)
 }

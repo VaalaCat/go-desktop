@@ -1,5 +1,5 @@
 // Run the shipped viewer with Chromium and the real Cobra serve command.
-// Usage: node quickstart-live.mjs /path/go-desktop /path/web
+// Usage: node quickstart-live.mjs /path/go-desktop /path/web [/path/go-desktop-v0.2.2]
 // Set CHROMIUM_BIN, PLAYWRIGHT_PACKAGE, SCREENSHOT or SCREENSHOT_SLOW as needed.
 import { createRequire } from "node:module";
 import { spawn } from "node:child_process";
@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { gzipSync } from "node:zlib";
 const require = createRequire(import.meta.url);
 const { chromium } = require(process.env.PLAYWRIGHT_PACKAGE || "playwright");
-const [cli, web] = process.argv.slice(2);
+const [cli, web, legacyCLI] = process.argv.slice(2);
 assert(cli && web, "CLI binary + web directory required");
 const testPassword = "Q7d!2mXe"; // test fixture only, never a user's credential
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -18,9 +18,9 @@ const children = [];
 const fixture = await mkdtemp(join(tmpdir(), "go-desktop-live-"));
 
 // 启动本地合成桌面并从 CLI 输出读取 Web 地址。
-async function peer(protocol, password = "") {
+async function peer(protocol, password = "", binary = cli) {
   // 1. 用临时回环端口启动各个监听器。
-  const child = spawn(cli, ["serve", "--synthetic", "--protocol", protocol,
+  const child = spawn(binary, ["serve", "--synthetic", "--protocol", protocol,
     "--http", "127.0.0.1:0", "--vnc-listen", "127.0.0.1:0", "--rdp-listen", "127.0.0.1:0",
     "--web-dir", fixture, "--width", "640", "--height", "360", "--fps", "6", "--password", password],
   { stdio: ["ignore", "pipe", "pipe"] });
@@ -231,6 +231,9 @@ try {
   await login(page, testPassword);
   await ready(page);
   assert.equal(await page.locator("go-desktop-viewer").evaluate(el => el.getStats().protocol), "native");
+  assert.equal(await page.locator("go-desktop-viewer").evaluate(el => el.getCapabilities().preview), true,
+    "A new Native Session peer must report the negotiated Preview capability");
+  console.log("PASS Native Session public capabilities: current peer reports Preview");
   const offscreen = await page.locator("go-desktop-viewer").evaluate(async el => {
     const root = el.shadowRoot, unavailable = canvas => {
       try { return canvas.getContext("2d") === null; } catch (error) { return error.name === "InvalidStateError"; }
@@ -272,6 +275,56 @@ try {
     "Built-in auth sends no token in either lane's WebSocket URL, including on video fallback");
   console.log("PASS built-in auth: HttpOnly cookie connects main and preview sockets without query tokens");
   console.log("PASS Native Session browser: both OffscreenCanvas transfers, nonblank PNG capture, raw .wasm.gz, fallback reuses one Worker and one WASM instantiation");
+
+  if (legacyCLI) {
+    const legacy = await peer("all", "", legacyCLI);
+    await page.route(`${legacy}preview-interop`, route => route.fulfill({ contentType: "text/html", body: "<canvas></canvas>" }));
+    await page.goto(`${legacy}preview-interop`);
+    const result = await page.evaluate(async holdMs => {
+      const { DesktopViewer } = await import("./desktop-viewer.js");
+      const viewer = new DesktopViewer({ canvas: document.querySelector("canvas"), bindPointer: false });
+      let frames = 0, ready = false;
+      const unexpected = [];
+      viewer.addEventListener("state", ({ detail }) => {
+        if (detail.phase === "ready") ready = true;
+        else if (ready) unexpected.push(detail.error?.message ?? detail.phase);
+      });
+      viewer.addEventListener("frame", () => frames++);
+      const waitFor = async predicate => {
+        const deadline = performance.now() + 5000;
+        while (!predicate() && !unexpected.length && performance.now() < deadline)
+          await new Promise(resolve => setTimeout(resolve, 20));
+        if (unexpected.length) throw Error(unexpected.join("; "));
+        if (!predicate()) throw Error("Native Session did not produce enough frames");
+      };
+      const results = [];
+      try {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          ready = false;
+          frames = 0;
+          const sid = `preview-interop-${attempt}`;
+          await viewer.start({ protocol: "native", url: `/session?preview=1&sid=${sid}`,
+            previewUrl: `/session/preview?sid=${sid}`, allowTrustedNone: true, allowSameOriginPlaintext: true,
+            codecs: "none", timeoutMs: 5000, enableInput: true });
+          await waitFor(() => frames >= 2);
+          viewer.setInputEnabled(true);
+          if (!viewer.sendPointer(140, 120, 1) || !viewer.sendPointer(140, 120, 0) || !viewer.typeText("a"))
+            throw Error("Native Session rejected click or typing");
+          if (holdMs) await new Promise(resolve => setTimeout(resolve, holdMs));
+          await waitFor(() => frames >= 3);
+          results.push([viewer.getStats().protocol, viewer.getCapabilities().preview, viewer.state.phase]);
+          ready = false;
+          viewer.stop();
+        }
+        return results;
+      } finally {
+        viewer.destroy();
+      }
+    }, Number(process.env.LEGACY_HOLD_MS) || 0);
+    assert.deepEqual(result, [["native", false, "ready"], ["native", false, "ready"]],
+      "The v0.2.2 peer must keep Native Session ready without Preview after reconnecting");
+    console.log("PASS Native Session public capabilities: v0.2.2 stays ready without Preview");
+  }
 
   const none = await peer("all");
   await page.goto(none);
@@ -389,11 +442,11 @@ try {
   assert.deepEqual(recovered.attempts, [{ abi: 1, version: recovered.version, protocol: "native", lanes: ["control"], sameVersion: true, loaded: true, aborted: false }]);
   assert(recovered.version > 0 && recovered.rawStatus === 1 && recovered.status === 2);
   assert.deepEqual(recovered.exposed, recovered.all);
-  assert.equal(recovered.exposed.length, 55);
+  assert.equal(recovered.exposed.length, 58);
   assert(recovered.exposed.includes("setColorDepth"));
   assert(recovered.callable);
   await ready(page);
-  console.log("PASS failed Worker: real script load error, new canvases, Reconnect, factory receives actual WASM versions; all 55 client exports present; cursor notice is quiet");
+  console.log("PASS failed Worker: real script load error, new canvases, Reconnect, factory receives actual WASM versions; all 58 client exports present; cursor notice is quiet");
   const embedded = await page.evaluate(async () => {
     const { WebSocketTransport } = await import("./desktop-viewer.js");
     const element = document.createElement("go-desktop-viewer");

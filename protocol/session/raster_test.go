@@ -4,7 +4,12 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"golang.org/x/image/font"
+	"golang.org/x/image/font/basicfont"
+	"golang.org/x/image/math/fixed"
 	"image"
+	"image/color"
+	"image/draw"
 	"testing"
 
 	"github.com/VaalaCat/go-desktop/frame"
@@ -130,5 +135,60 @@ func TestMixedRasterExactSmallAndLossyPhoto(t *testing.T) {
 	invalid[14+8] = byte(RasterJPEG)
 	if _, e = parseRasterUpdate(invalid, frame.DefaultMaxPixels, MaxPayloadBytes); !errors.Is(e, ErrProtocol) {
 		t.Fatal("mismatched image codec accepted", e)
+	}
+}
+
+// A single dirty rectangle may cover both moving content and a large
+// updated editor. Old size-only JPEG selection blurred every glyph.
+func TestRasterMixedWholeDesktopPreservesColoredText(t *testing.T) {
+	base := solid(t, 1024, 512, 12)
+	next := noisyVisual(base, image.Rect(512, 0, 1024, 512), 7)
+	text := image.Rect(0, 0, 512, 512)
+	ui := image.NewRGBA(text)
+	draw.Draw(ui, text, image.NewUniform(color.RGBA{R: 22, G: 29, B: 40, A: 255}), image.Point{}, draw.Src)
+	for y := 15; y < text.Dy(); y += 17 {
+		d := font.Drawer{Dst: ui, Src: image.NewUniform(color.RGBA{R: 244, G: 88, B: 65, A: 255}), Face: basicfont.Face7x13, Dot: fixed.P(8, y)}
+		d.DrawString("func main()  // colored text while dragging or scrolling")
+		d.Src = image.NewUniform(color.RGBA{R: 63, G: 224, B: 231, A: 255})
+		d.Dot = fixed.P(365, y)
+		d.DrawString("return nil")
+	}
+	for y := range text.Dy() {
+		frame.SwapRedBlue(next.Row(y, 0, text.Dx()), ui.Pix[ui.PixOffset(0, y):][:text.Dx()*4], true)
+	}
+	wire, err := prepareRasterQuality(frame.PixelFrame{Buffer: next, Sequence: 2}, base, []image.Rectangle{next.Bounds()}, MaxPayloadBytes, 55)
+	if err != nil {
+		t.Fatal(err)
+	}
+	update, err := parseRasterUpdate(wire[visualHeader:], frame.DefaultMaxPixels, MaxPayloadBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rendered := image.NewRGBA(next.Bounds())
+	var textArea int
+	var photo bool
+	for _, tile := range update.Rects {
+		if tile.Rect.Overlaps(text) {
+			if !tile.Rect.In(text) || tile.Codec != RasterPNG {
+				t.Fatalf("text region was blurred: %v %v", tile.Rect, tile.Codec)
+			}
+			textArea += tile.Rect.Dx() * tile.Rect.Dy()
+		} else if tile.Codec == RasterJPEG {
+			photo = true
+		}
+		pixels, err := tile.Decode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		draw.Draw(rendered, tile.Rect, pixels, pixels.Bounds().Min, draw.Src)
+	}
+	if textArea != text.Dx()*text.Dy() || !photo {
+		t.Fatalf("incomplete mixed presentation: text=%d photo=%v", textArea, photo)
+	}
+	for y := range text.Dy() {
+		a, b := rendered.Pix[rendered.PixOffset(0, y):][:text.Dx()*4], ui.Pix[ui.PixOffset(0, y):][:text.Dx()*4]
+		if !bytes.Equal(a, b) {
+			t.Fatalf("text row %d differs from exact source", y)
+		}
 	}
 }

@@ -41,13 +41,16 @@ async function until(test,label,pictures=true){
  }
 }
 function noisy(seed){let n=seed>>>0;const p=new Uint8Array(w*h*4);for(let i=0;i<p.length;i+=4){n^=n<<13;n^=n>>>17;n^=n<<5;p[i]=n&255;p[i+1]=(n>>>8)&255;p[i+2]=(n>>>16)&255;p[i+3]=255;}return p;}
+function mixed(){const p=noisy(1);for(let y=0;y<128;y++)for(let x=0;x<128;x++){const index=(y*w+x)*4;p.set(y%13<8&&x%11<3?[210,130,34,255]:[24,32,40,255],index)}return p}
 function rgba(p){const o=p.slice();for(let i=0;i<p.length;i+=4){o[i]=p[i+2];o[i+2]=p[i];}return o;}
 function push(p){assert.equal(a.publishFrame(server,p,w,h),0);}
 try{
  const initial=await until(()=>a.nextVisual(client),'initial exact frame');
  assert(initial.isFullFrame);
- assert.equal(Math.floor(a.desktopCapabilities(client)/2**36)%4,3,'lanes not negotiated');
- push(noisy(1));
+ const capabilities=a.desktopCapabilities(client);
+ assert.equal(Math.floor(capabilities/2**36)%2,1,'Picture lane not negotiated');
+ assert.equal(Math.floor(capabilities/2**46)%2,1,'Preview lane not negotiated');
+ push(mixed());
  // Stop forwarding picture bytes while preserving control traffic. More
  // than the single-stream 30 pending input credit must make progress.
  await until(()=>a.nativeLaneState(server,1).outputReady>0,'picture wait',false);
@@ -55,13 +58,13 @@ try{
  assert.equal(preview.sequence,initial.sequence);
  assert.equal(preview.isPreviewOnly,true);
  assert.equal(preview.rects.length,0);
- assert(preview.preview.rects.every(r=>r.kind==='jpeg'));
+ assert(preview.preview.rects.some(r=>r.kind==='png') && preview.preview.rects.some(r=>r.kind==='jpeg'));
  for(let i=0;i<96;i++){assert.equal(a.sendKey(client,100+(i>>1),!(i&1)),0);
   const event=await until(()=>a.nextInput(server),'control blocked',false);assert(event);}
  const next=await until(()=>{const v=a.nextVisual(client);return v?.rects.length&&v},'reliable replacement');
  assert(next.preview.clear.length);
  assert.equal(next.isPreviewOnly,false);
  assert(previewBytes>0);
- console.log('PASS Go JS/WASM separate control, JPEG overlay before picture, and reliable overlay clear');
+ console.log('PASS Go JS/WASM separate control, mixed PNG/JPEG overlay before picture, and reliable overlay clear');
 }finally{a.close(client);a.close(server);}
 process.exit(0);

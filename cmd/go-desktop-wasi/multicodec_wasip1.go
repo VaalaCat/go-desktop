@@ -25,7 +25,7 @@ func codecID(c media.Codec) uint32 {
 	return 0
 }
 func makeModernNative(capacity, max, trusted, flags, mask uint32, create func(int, int, bool, host.Options) (*host.Session, error)) uint32 {
-	if capacity > queue.MaxCapacity || max > 16*1024*1024 || trusted != 1 || flags > 7 || len(sessions) >= 8 || mask == 0 || mask > 31 {
+	if capacity > queue.MaxCapacity || max > 16*1024*1024 || trusted != 1 || flags&^uint32(0xc7) != 0 || len(sessions) >= 8 || mask == 0 || mask > 31 {
 		return 0
 	}
 	opt := nativeFlags(flags)

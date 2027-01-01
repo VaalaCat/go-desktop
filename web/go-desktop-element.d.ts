@@ -81,6 +81,7 @@ export class GoDesktopViewerElement extends HTMLElement {
   sendPhysicalKey(hidUsage: number, down: boolean): boolean;
   typeText(text: string): boolean;
   sendPointer(x: number, y: number, buttons?: number, wheel?: 0|8|16|32|64): boolean;
+  sendScroll(x:number,y:number,unit:1|2,dx:number,dy:number,end?:boolean):boolean;
   capturePNG(): Promise<Blob>;
   getStats(): ViewerStats;
   addEventListener<K extends keyof GoDesktopViewerEvents>(type: K, listener: (event: GoDesktopViewerEvents[K]) => void, options?: boolean | AddEventListenerOptions): void;

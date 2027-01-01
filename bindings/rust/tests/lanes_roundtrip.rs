@@ -1,5 +1,5 @@
 use anyhow::{Result, ensure};
-use go_desktop_wasi::{NativeExtensionFeatures, NativeFeatures, NativeLane, NativeLaneOptions, NativeVisualMode, NativePreviewUpdate, NativeVisualUpdateV2, Options, Reactor, Role, Status};
+use go_desktop_wasi::{NativeExtensionFeatures, NativeFeatures, NativeLane, NativeLaneOptions, NativeVisualMode, NativePreviewUpdate, NativeVisualUpdateV2, Options, PresentationStage, Reactor, Role, Status};
 use std::{env,fs,time::{Duration,Instant}};
 
 struct Link { bytes: [u8;4096], at:usize,end:usize }
@@ -63,7 +63,12 @@ fn real_native_lanes_raster_and_repair()->Result<()>{
     let client=Reactor::open_native_lanes(&module,Role::Client,options,features,NativeVisualMode::Hybrid,&[],NativeExtensionFeatures::default(),lanes)?;
     let mut p=Pair{server,client,links:std::array::from_fn(|_|Link::default()),preview_bytes:0};
     ensure!(matches!(p.next()?.0,NativeVisualUpdateV2::Lossless{..}));
-    p.server.publish_frame(480,320,&noisy(1))?;
+    let id=p.client.last_native_visual_delivery_id()?;ensure!(id!=0);
+    p.client.report_native_presentation(id,PresentationStage::Submitted)?;
+    p.client.report_native_presentation(id,PresentationStage::Presented)?;
+    let mut mixed=noisy(1);
+    for y in 0..128 {for x in 0..128 {let i=(y*480+x)*4; mixed[i..i+4].copy_from_slice(if y%13<8&&x%11<3{&[210,130,34,255]}else{&[24,32,40,255]});}}
+    p.server.publish_frame(480,320,&mixed)?;
     let start=Instant::now();
     while p.server.native_lane_info(NativeLane::Picture)?.unwrap().output_ready==0{p.pump(false)?;ensure!(start.elapsed()<Duration::from_secs(5))}
     for i in 0..96 {
@@ -76,13 +81,13 @@ fn real_native_lanes_raster_and_repair()->Result<()>{
     }
     let start=Instant::now();
     loop {
-        if let Some(v)=p.client.next_native_preview()?{ensure!(!v.tiles.is_empty());break}
+        if let Some(v)=p.client.next_native_preview()?{ensure!(v.tiles.iter().any(|t|t.codec==go_desktop_wasi::RasterCodec::Png)&&v.tiles.iter().any(|t|t.codec==go_desktop_wasi::RasterCodec::Jpeg));break}
         p.pump(false)?;ensure!(start.elapsed()<Duration::from_secs(5),"independent overlay timeout");
     }
     ensure!(p.preview_bytes>0);
     let (v,overlay)=p.next()?;
     match v {
-        NativeVisualUpdateV2::Lossless{frame,..}=>ensure!(frame.bgra==noisy(1)),
+        NativeVisualUpdateV2::Lossless{frame,..}=>ensure!(frame.bgra==mixed),
         _=>anyhow::bail!("expected exact picture"),
     }
     ensure!(overlay.is_some_and(|v|!v.clear.is_empty()),"missing overlay clear");

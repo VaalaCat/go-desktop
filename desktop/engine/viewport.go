@@ -33,7 +33,7 @@ func (s *Session) AttachScaledViewport(allowInput bool) desktop.Desktop {
 
 func (s *Session) attachViewport(allowInput bool, size image.Point, scalable bool) desktop.Desktop {
 	base := s.Attach(allowInput)
-	v := &viewportView{size: size, scalable: scalable, percent: 100, colorDepth: frame.ColorDepthOriginal}
+	v := &viewportView{size: size, scalable: scalable, percent: 100, adaptiveScale: 100, colorDepth: frame.ColorDepthOriginal}
 	if c, ok := base.(*controlledView); ok {
 		v.base = c.view
 		control := &viewportController{viewportView: v, control: c}
@@ -58,6 +58,14 @@ func (v *scaledViewportView) SetOutputSize(ctx context.Context, percent int, max
 func (v *scaledViewportController) SetOutputSize(ctx context.Context, percent int, maxSize image.Point) error {
 	return v.setOutputSize(ctx, percent, maxSize)
 }
+func (v *scaledViewportView) SetAdaptiveOutputScale(ctx context.Context, percent int) error {
+	return v.setAdaptiveOutputScale(ctx, percent)
+}
+
+func (v *scaledViewportController) SetAdaptiveOutputScale(ctx context.Context, percent int) error {
+	return v.setAdaptiveOutputScale(ctx, percent)
+}
+
 func (v *scaledViewportController) Resize(ctx context.Context, size image.Point) error {
 	return v.control.Resize(ctx, size)
 }
@@ -104,7 +112,7 @@ type viewportView struct {
 	base                                  *view
 	size                                  image.Point
 	scalable                              bool
-	percent                               int
+	percent, adaptiveScale                int
 	maxSize                               image.Point
 	colorDepth                            frame.ColorDepth
 	revision, renderedRevision            uint64
@@ -135,6 +143,26 @@ func (v *viewportView) setOutputSize(ctx context.Context, percent int, maxSize i
 	}
 	if v.percent != percent || v.maxSize != maxSize {
 		v.percent, v.maxSize = percent, maxSize
+		v.revision++
+		v.pixelsChanged.reset()
+	}
+	return nil
+}
+
+func (v *viewportView) setAdaptiveOutputScale(ctx context.Context, percent int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if percent < 1 || percent > 100 {
+		return fmt.Errorf("engine: invalid adaptive output scale %d%%", percent)
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.closed {
+		return ErrClosed
+	}
+	if v.adaptiveScale != percent {
+		v.adaptiveScale = percent
 		v.revision++
 		v.pixelsChanged.reset()
 	}
@@ -193,25 +221,74 @@ func (v *viewportView) PixelSnapshot(ctx context.Context) (frame.PixelFrame, <-c
 	// never holds the coordinate/cursor mutex or the shared source lock.
 	v.snapshotMu.Lock()
 	defer v.snapshotMu.Unlock()
-	f, ch, e := v.base.PixelSnapshot(ctx)
-	if e != nil {
-		return frame.PixelFrame{}, ch, e
+	f, ch, err := v.base.PixelSnapshot(ctx)
+	if err != nil {
+		return frame.PixelFrame{}, ch, err
 	}
+	p, ch, _, err := v.renderSnapshot(ctx, f, ch)
+	return p, ch, err
+}
+
+// Scaled views can lend the source's paired native surface only if the
+// actual presentation is identity (full size and original color). Scaling
+// or reducing colors does not silently expose a mismatched GPU image.
+func (v *scaledViewportView) VisualSnapshot(ctx context.Context) (frame.PixelFrame, frame.SurfaceFrame, <-chan struct{}, error) {
+	return v.visualSnapshot(ctx)
+}
+func (v *scaledViewportController) VisualSnapshot(ctx context.Context) (frame.PixelFrame, frame.SurfaceFrame, <-chan struct{}, error) {
+	return v.visualSnapshot(ctx)
+}
+func (v *viewportView) visualSnapshot(ctx context.Context) (frame.PixelFrame, frame.SurfaceFrame, <-chan struct{}, error) {
+	v.snapshotMu.Lock()
+	defer v.snapshotMu.Unlock()
+	v.mu.Lock()
+	eligible := !v.closed && v.percent == 100 && v.adaptiveScale == 100 && v.colorDepth == frame.ColorDepthOriginal &&
+		(v.maxSize == (image.Point{}) || v.geometry != nil && v.renderedRevision == v.revision && v.geometry.Output == v.geometry.Source)
+	v.mu.Unlock()
+	var f frame.PixelFrame
+	var lease frame.SurfaceFrame
+	var ch <-chan struct{}
+	var err error
+	if eligible {
+		f, lease, ch, err = v.base.VisualSnapshot(ctx)
+	} else {
+		f, ch, err = v.base.PixelSnapshot(ctx)
+	}
+	if err != nil {
+		lease.Close()
+		return frame.PixelFrame{}, frame.SurfaceFrame{}, ch, err
+	}
+	result, ch, identity, err := v.renderSnapshot(ctx, f, ch)
+	if err != nil || !identity || lease.Surface == nil || result.Time.IsZero() || !result.Time.Equal(lease.Time) || f.Sequence != lease.Sequence {
+		lease.Close()
+		return result, frame.SurfaceFrame{}, ch, err
+	}
+	// Native pixels identify the same acquisition; remap to the view's
+	// sequence and exact damage history, never the underlying host's IDs.
+	lease.Sequence = result.Sequence
+	lease.DamageBase, lease.Damage, lease.DamageTrail, lease.Motion = result.DamageBase, result.Damage, result.DamageTrail, result.Motion
+	return result, lease, ch, nil
+}
+
+// renderSnapshot is called with snapshotMu held. The identity bit is taken
+// at the same revision as the published output, not a later configuration.
+func (v *viewportView) renderSnapshot(ctx context.Context, f frame.PixelFrame, ch <-chan struct{}) (frame.PixelFrame, <-chan struct{}, bool, error) {
+	var e error
 	for {
 		v.mu.Lock()
 		if v.closed {
 			v.mu.Unlock()
-			return frame.PixelFrame{}, ch, ErrClosed
+			return frame.PixelFrame{}, ch, false, ErrClosed
 		}
 		previous, geometry, raw, gen := v.last, v.geometry, v.rawSequence, v.rawGeneration
-		percent, maxSize, revision, depth := v.percent, v.maxSize, v.revision, v.colorDepth
+		percent, scale, maxSize, revision, depth := v.percent, v.adaptiveScale, v.maxSize, v.revision, v.colorDepth
 		reconfigured := revision != v.renderedRevision
 		if !reconfigured && f.Sequence == raw && previous.Buffer != nil {
 			if v.scalable {
 				ch = v.pixelsChanged.join(&v.mu, ch)
 			}
 			v.mu.Unlock()
-			return previous, ch, nil
+			return previous, ch, geometry != nil && geometry.Source == geometry.Output && depth == frame.ColorDepthOriginal, nil
 		}
 		v.mu.Unlock()
 		changedSource := geometry == nil || f.Generation != gen || f.Buffer.Bounds().Size() != geometry.Source
@@ -219,11 +296,18 @@ func (v *viewportView) PixelSnapshot(ctx context.Context) (frame.PixelFrame, <-c
 		if changedGeometry {
 			if v.scalable {
 				geometry, e = frame.NewScaledViewport(f.Buffer.Bounds().Size(), percent, maxSize)
+				if e == nil && scale < 100 {
+					// Apply the network factor to the result of the user's
+					// explicit fit, rather than applying it before the max
+					// dimensions (which would ignore tight manual ceilings).
+					limit := image.Pt(max(2, geometry.Output.X*scale/100), max(2, geometry.Output.Y*scale/100))
+					geometry, e = frame.NewScaledViewport(geometry.Source, 100, limit)
+				}
 			} else {
 				geometry, e = frame.NewViewport(f.Buffer.Bounds().Size(), v.size)
 			}
 			if e != nil {
-				return frame.PixelFrame{}, ch, e
+				return frame.PixelFrame{}, ch, false, e
 			}
 		}
 		next := previous
@@ -231,12 +315,12 @@ func (v *viewportView) PixelSnapshot(ctx context.Context) (frame.PixelFrame, <-c
 		if changedGeometry || !known || len(hints) != 0 {
 			b, e := v.base.s.viewportCache.render(ctx, geometry, f)
 			if e != nil {
-				return frame.PixelFrame{}, ch, e
+				return frame.PixelFrame{}, ch, false, e
 			}
 			if depth != frame.ColorDepthOriginal {
 				b, e = depth.ReduceColors(b)
 				if e != nil {
-					return frame.PixelFrame{}, ch, e
+					return frame.PixelFrame{}, ch, false, e
 				}
 			}
 			next = frame.PixelFrame{Buffer: b, Time: f.Time, Sequence: previous.Sequence + 1, Generation: previous.Generation}
@@ -258,17 +342,20 @@ func (v *viewportView) PixelSnapshot(ctx context.Context) (frame.PixelFrame, <-c
 				}
 			}
 		}
+		if !changedGeometry && next.Sequence > previous.Sequence {
+			next.Motion = geometry.ProjectMotion(frame.NewMotionHints(raw, f.Motion.Since(raw)), previous.Sequence)
+		}
 		v.mu.Lock()
 		if revision != v.revision {
 			v.mu.Unlock()
 			if err := ctx.Err(); err != nil {
-				return frame.PixelFrame{}, ch, err
+				return frame.PixelFrame{}, ch, false, err
 			}
 			continue
 		}
 		if v.closed {
 			v.mu.Unlock()
-			return frame.PixelFrame{}, ch, ErrClosed
+			return frame.PixelFrame{}, ch, false, ErrClosed
 		}
 		v.geometry, v.rawSequence, v.rawGeneration, v.last = geometry, f.Sequence, f.Generation, next
 		v.renderedRevision = revision
@@ -284,7 +371,7 @@ func (v *viewportView) PixelSnapshot(ctx context.Context) (frame.PixelFrame, <-c
 			v.cursorChanged.reset()
 		}
 		v.mu.Unlock()
-		return next, ch, nil
+		return next, ch, geometry.Source == geometry.Output && depth == frame.ColorDepthOriginal, nil
 	}
 }
 func (v *viewportView) ClipboardSnapshot(ctx context.Context) (desktop.ClipboardSnapshot, <-chan struct{}, error) {
@@ -384,7 +471,7 @@ func (v *viewportController) currentGeometry() (*frame.Viewport, desktop.InputGe
 
 func (v *scaledViewportController) Input(ctx context.Context, e desktop.Event) error {
 	return v.control.inputMapped(ctx, e, func(e desktop.Event) (desktop.Event, error) {
-		if e.Kind != desktop.Pointer {
+		if e.Kind != desktop.Pointer && e.Kind != desktop.Scroll {
 			return e, nil
 		}
 		s := v.control.s
@@ -407,7 +494,7 @@ func (v *scaledViewportController) Input(ctx context.Context, e desktop.Event) e
 			e.FrameSize = image.Point{}
 			return e, nil
 		}
-		if held := v.control.buttons; held&^e.Buttons != 0 {
+		if held := v.control.buttons; e.Kind == desktop.Pointer && held&^e.Buttons != 0 {
 			e.Buttons &= held // release only; invalid geometry may not press another button
 			e.Position = v.control.pos
 			if sourceSize != (image.Point{}) {
@@ -422,7 +509,7 @@ func (v *scaledViewportController) Input(ctx context.Context, e desktop.Event) e
 
 func (v *viewportController) Input(ctx context.Context, e desktop.Event) error {
 	return v.control.inputMapped(ctx, e, func(e desktop.Event) (desktop.Event, error) {
-		if e.Kind != desktop.Pointer {
+		if e.Kind != desktop.Pointer && e.Kind != desktop.Scroll {
 			return e, nil
 		}
 		g, _, err := v.currentGeometry()
@@ -433,12 +520,15 @@ func (v *viewportController) Input(ctx context.Context, e desktop.Event) error {
 		if !ok {
 			// A drag can leave the content, but a new click in a letterbox
 			// must never be mapped to an unrelated edge of the source.
-			if v.control.buttons == 0 {
+			if e.Kind == desktop.Scroll || v.control.buttons == 0 {
 				return e, desktop.ErrUnsupportedInput
 			}
 			p, _ = g.ToSource(clampPoint(e.Position, g.Content))
 		}
 		e.Position = p
+		if e.Kind == desktop.Scroll {
+			e.FrameSize = image.Point{}
+		}
 		return e, nil
 	})
 }
@@ -596,4 +686,8 @@ func (v *viewportController) Pen(ctx context.Context, p desktop.PenEvent) error 
 		}
 		return nil
 	})
+}
+
+func (v *viewportController) ScrollCapabilities() desktop.ScrollUnit {
+	return v.control.ScrollCapabilities()
 }

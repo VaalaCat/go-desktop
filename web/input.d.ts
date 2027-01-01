@@ -11,7 +11,7 @@ export interface DesktopInputViewport extends DesktopPoint {
   maxScale: number;
 }
 export interface DesktopInputOptions {
-  viewer: Pick<DesktopViewer, "state" | "sendKey" | "sendKeys" | "sendPointer" | "sendDigitizerPointer" | "sendTouch" | "typeText" | "addEventListener">;
+  viewer: Pick<DesktopViewer, "state" | "sendKey" | "sendKeys" | "sendPointer" | "sendScroll" | "scrollCapabilities" | "sendDigitizerPointer" | "sendTouch" | "typeText" | "addEventListener">;
   surface: HTMLElement;
   keyboardTarget?: HTMLElement | (() => HTMLElement);
   imeTarget?: HTMLTextAreaElement;
@@ -47,6 +47,8 @@ export function bindCanvasInput(options: {
   canvas: HTMLCanvasElement; signal: AbortSignal; keys: Map<string, number>; pointer: { id: number | null };
   canInput(): boolean; focused(): boolean; sendKey(key: number, down: boolean): boolean;
   sendPointer(x: number, y: number, mask: number): boolean;
+  scrollCapabilities?(): number;
+  sendScroll?(x:number,y:number,unit:1|2,dx:number,dy:number,end:boolean):boolean;
   nativePointer(event: PointerEvent, phase: "down" | "up" | "move" | "cancel" | "leave"): boolean;
   position(event: PointerEvent | WheelEvent): DesktopPoint | null; releaseInputs(): void; buttonMask(): number;
   digitizer(): { find(id: number): { local: Map<number, { down: boolean }> } | null; cancel(id: number): void } | undefined;

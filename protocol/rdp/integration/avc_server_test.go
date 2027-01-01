@@ -96,7 +96,7 @@ func TestRealRDPAVC420Server(t *testing.T) {
 			return errors.New("fixture auth")
 		}
 		return nil
-	}, Open: func(context.Context, *yard.ConnInfo) (desktop.Desktop, error) { return d, nil }, AVC420Encoder: func(_ context.Context, size image.Point) (h264.Encoder, error) {
+	}, Open: func(context.Context, *yard.ConnInfo) (desktop.Desktop, error) { return d, nil }, FullVideo: true, AVC420Encoder: func(_ context.Context, size image.Point) (h264.Encoder, error) {
 		if size != image.Pt(320, 192) {
 			return nil, fmt.Errorf("bad padded size %v", size)
 		}
@@ -122,7 +122,7 @@ func TestRealRDPAVC420Server(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := client.Connect(ctx, fragmentConn{conn}, client.ClientConfig{Username: "fixture", Password: "test-only", CertificateFingerprint: pin, Width: 320, Height: 180, EnableGFX: true, H264Decoder: func(context.Context) (h264.YCbCrDecoder, error) { return &avcTestDecoder{tool}, nil }})
+	c, err := client.Connect(ctx, fragmentConn{conn}, client.ClientConfig{Username: "fixture", Password: "test-only", CertificateFingerprint: pin, Width: 320, Height: 180, H264Decoder: func(context.Context) (h264.YCbCrDecoder, error) { return &avcTestDecoder{tool}, nil }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,7 +206,7 @@ func TestRealRDPAVC420ServerFallback(t *testing.T) {
 			defer d.Close()
 			tlsCfg, pin := cert(t)
 			var opened atomic.Int32
-			s, e := server.NewServer(server.ServerConfig{TLSConfig: tlsCfg, Authorize: func(context.Context, *yard.ConnInfo) error { return nil }, Open: func(context.Context, *yard.ConnInfo) (desktop.Desktop, error) { return d, nil }, AVC420Encoder: func(context.Context, image.Point) (h264.Encoder, error) {
+			s, e := server.NewServer(server.ServerConfig{TLSConfig: tlsCfg, Authorize: func(context.Context, *yard.ConnInfo) error { return nil }, Open: func(context.Context, *yard.ConnInfo) (desktop.Desktop, error) { return d, nil }, FullVideo: true, AVC420Encoder: func(context.Context, image.Point) (h264.Encoder, error) {
 				opened.Add(1)
 				return nil, errors.New("test hardware unavailable")
 			}})
@@ -226,7 +226,7 @@ func TestRealRDPAVC420ServerFallback(t *testing.T) {
 				}
 				done <- e
 			}()
-			cfg := client.ClientConfig{Username: "fixture", Password: "test-only", CertificateFingerprint: pin, Width: b.Width, Height: b.Height, EnableGFX: true}
+			cfg := client.ClientConfig{Username: "fixture", Password: "test-only", CertificateFingerprint: pin, Width: b.Width, Height: b.Height}
 			if peerAVC {
 				cfg.H264Decoder = func(context.Context) (h264.YCbCrDecoder, error) { return nil, errors.New("decoder must not be opened") }
 			}

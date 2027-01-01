@@ -8,10 +8,14 @@ package x11
 
 import (
 	"context"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"image"
+	"net"
 	"os"
+	"regexp"
 	"strconv"
 	"sync"
 	"time"
@@ -73,7 +77,7 @@ func (p *Provider) connect(ctx context.Context) (*xgb.Conn, error) {
 	if p.opt.Display == "" {
 		return nil, fmt.Errorf("x11: DISPLAY is not configured")
 	}
-	c, e := xgb.NewConnDisplay(p.opt.Display)
+	c, e := connectDisplay(ctx, p.opt.Display)
 	if e != nil {
 		return nil, fmt.Errorf("x11: open authenticated display: %w", e)
 	}
@@ -83,6 +87,92 @@ func (p *Provider) connect(ctx context.Context) (*xgb.Conn, error) {
 	}
 	return c, nil
 }
+
+var localDisplay = regexp.MustCompile(`^:([0-9]+)(?:\.([0-9]+))?$`)
+
+// connectDisplay 优先连接 Linux 本机 X11 的抽象套接字，保留 xgb 的文件连接。
+func connectDisplay(ctx context.Context, display string) (*xgb.Conn, error) {
+	// 1. 只有 :N 和 :N.M 使用抽象地址，其他 DISPLAY 沿用 xgb。
+	parts := localDisplay.FindStringSubmatch(display)
+	if parts == nil {
+		return xgb.NewConnDisplay(display)
+	}
+	displayNumber, err := strconv.Atoi(parts[1])
+	if err != nil {
+		return nil, fmt.Errorf("bad display string: %s", display)
+	}
+	var screen int
+	if parts[2] != "" {
+		screen, err = strconv.Atoi(parts[2])
+		if err != nil {
+			return nil, fmt.Errorf("bad display string: %s", display)
+		}
+	}
+	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", "@/tmp/.X11-unix/X"+parts[1])
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return xgb.NewConnDisplay(display)
+	}
+
+	// 2. 按显示号完成 Xauthority 握手，并补齐 xgb 的屏幕编号。
+	protocol, cookie := readLocalDisplayAuthority(parts[1])
+	var x *xgb.Conn
+	if protocol == "" && cookie == nil {
+		x, err = xgb.NewConnNet(conn)
+	} else if protocol != "MIT-MAGIC-COOKIE-1" || len(cookie) != 16 {
+		err = fmt.Errorf("unsupported auth protocol %s", protocol)
+	} else {
+		x, err = xgb.NewConnNetWithCookieHex(conn, hex.EncodeToString(cookie))
+	}
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	x.DisplayNumber, x.DefaultScreen = displayNumber, screen
+	return x, nil
+}
+
+// readLocalDisplayAuthority 读取 xgb 会用于本机显示的第一条授权记录。
+func readLocalDisplayAuthority(display string) (string, []byte) {
+	// 1. 按 xgb 的文件、主机名和显示号选择授权记录。
+	host, err := os.Hostname()
+	if err != nil {
+		return "", nil
+	}
+	authority := os.Getenv("XAUTHORITY")
+	if authority == "" {
+		home := os.Getenv("HOME")
+		if home == "" {
+			return "", nil
+		}
+		authority = home + "/.Xauthority"
+	}
+	data, _ := os.ReadFile(authority)
+	for len(data) >= 2 {
+		family := binary.BigEndian.Uint16(data)
+		data = data[2:]
+		var fields [4][]byte
+		for i := range fields {
+			if len(data) < 2 {
+				return "", nil
+			}
+			n := int(binary.BigEndian.Uint16(data))
+			data = data[2:]
+			if n > len(data) || n > 256 {
+				return "", nil
+			}
+			fields[i], data = data[:n], data[n:]
+		}
+		if (family == 65535 || family == 256 && string(fields[0]) == host) &&
+			(len(fields[1]) == 0 || string(fields[1]) == display) {
+			return string(fields[2]), fields[3]
+		}
+	}
+	return "", nil
+}
+
 func supported(setup *xproto.SetupInfo, screen *xproto.ScreenInfo) error {
 	if setup.ImageByteOrder != xproto.ImageOrderLSBFirst {
 		return fmt.Errorf("x11: P1 supports little-endian root images only")

@@ -23,7 +23,7 @@ import (
 type multiFixture struct {
 	caps                                    []video.Capability
 	opens, closes, frames, decoded, configs atomic.Int32
-	fail                                    atomic.Bool
+	fail, failNative                        atomic.Bool
 	verify                                  func(video.EncoderConfig, video.Input)
 }
 
@@ -51,7 +51,7 @@ type multiEncoder struct {
 }
 
 func (e *multiEncoder) Send(_ context.Context, i video.Input) error {
-	if e.p.fail.Load() {
+	if e.p.fail.Load() || e.c.Native && e.p.failNative.Load() {
 		return errors.New("fixture failure")
 	}
 	if x := i.Validate(e.c); x != nil {
@@ -230,13 +230,14 @@ func TestMultiCodecPreferenceAndLegacyFallback(t *testing.T) {
 
 func TestMultiCodecExactIdleAndRegionRepair(t *testing.T) {
 	for _, region := range []bool{false, true} {
-		for _, native := range []bool{false, true} {
+		for _, path := range []string{"cpu", "native", "auto"} {
+			native := path != "cpu"
 			name := "full"
 			if region {
 				name = "ROI"
 			}
 			if native {
-				name += "-native"
+				name += "-" + path
 			}
 			t.Run(name, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
@@ -284,7 +285,7 @@ func TestMultiCodecExactIdleAndRegionRepair(t *testing.T) {
 						policy.Region = &RegionVideoPolicy{EnterFrames: 1, MinSavings: -1}
 						requested |= FeatureRegionVisual
 					}
-					ctx, c := connectMulti(t, src, ServerConfig{VideoProvider: p, VideoNative: native, Hybrid: policy}, requested, []media.Codec{media.H265})
+					ctx, c := connectMulti(t, src, ServerConfig{VideoProvider: p, VideoNative: path == "native", Hybrid: policy}, requested, []media.Codec{media.H265})
 					first, e := c.NextVisual(ctx)
 					if e != nil || first.Mode != VisualLossless {
 						t.Fatal(first.Mode, e)
@@ -451,5 +452,50 @@ func TestCodecInputCreditRetryBounded(t *testing.T) {
 	}
 	if codecTimeout(false) != 250*time.Millisecond || codecTimeout(true) <= codecTimeout(false) {
 		t.Fatal("steady frame budget changed")
+	}
+}
+
+func TestAutomaticNativeVideoFallbackResetsSameNegotiatedCodec(t *testing.T) {
+	for _, disable := range []bool{false, true} {
+		t.Run(map[bool]string{false: "automatic", true: "cpu-opt-out"}[disable], func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				d := newNativeClassFixture(solid(t, 320, 180, 0))
+				p := &multiFixture{caps: []video.Capability{{Codec: media.H264, Encode: true, NativeEncode: true}}}
+				var cpu, native atomic.Int32
+				p.verify = func(c video.EncoderConfig, i video.Input) {
+					if c.Native {
+						native.Add(1)
+					} else {
+						cpu.Add(1)
+					}
+				}
+				ctx, c := connectMulti(t, d, ServerConfig{VideoProvider: p, DisableNativePreference: disable, Hybrid: &AdaptiveVideoPolicy{EnterFrames: 1, EnterFraction: .1, ExitFraction: .05}}, FeatureHybridVisual|FeatureFrames, []media.Codec{media.H264})
+				if v, e := c.NextVisual(ctx); e != nil || v.Mode != VisualLossless {
+					t.Fatal(v.Mode, e)
+				}
+				d.publish(solid(t, 320, 180, 90), frame.D3D11CaptureEvidence{CaptureID: 1})
+				v, e := c.NextVisual(ctx)
+				if e != nil || v.Mode != VisualVideo || !v.Video.Reset || v.Video.Codec != media.H264 {
+					t.Fatal(v.Mode, v.Video, e)
+				}
+				if disable && (native.Load() != 0 || cpu.Load() != 1) || !disable && (native.Load() != 1 || cpu.Load() != 0) {
+					t.Fatal(native.Load(), cpu.Load())
+				}
+				p.failNative.Store(true)
+				d.publish(solid(t, 320, 180, 160), frame.D3D11CaptureEvidence{CaptureID: 1})
+				w, e := c.NextVisual(ctx)
+				if e != nil || w.Mode != VisualVideo || w.Video.Reset == disable || w.Video.Codec != media.H264 {
+					t.Fatal(w.Mode, w.Video.Reset, e)
+				}
+				if cpu.Load() < 1 {
+					t.Fatal("no fallback")
+				}
+				d.publish(solid(t, 320, 180, 220), frame.D3D11CaptureEvidence{CaptureID: 1})
+				z, e := c.NextVisual(ctx)
+				if e != nil || z.Mode != VisualVideo || z.Video.Reset {
+					t.Fatal(z.Mode, z.Video.Reset, e)
+				}
+			})
+		})
 	}
 }

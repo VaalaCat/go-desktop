@@ -9,10 +9,12 @@ pub struct NativeFeatures {
     pub cursor: bool,
     pub clipboard: bool,
     pub input: bool,
+    /// Explicit server capability mask (1 pixel, 2 wheel120); client negotiates both.
+    pub scroll_units: u8,
 }
 impl NativeFeatures {
     pub(super) fn bits(self) -> u32 {
-        u32::from(self.cursor) | u32::from(self.clipboard) << 1 | u32::from(self.input) << 2
+        u32::from(self.cursor) | u32::from(self.clipboard) << 1 | u32::from(self.input) << 2 | u32::from(self.scroll_units & 3) << 6
     }
 }
 /// Separate explicit extension offers; actual permission is negotiated.
@@ -97,11 +99,25 @@ pub struct NativeClipboard {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NativeInput {
+    Scroll(NativeScroll),
     Keysym { keysym: u32, down: bool },
     Pointer { x: u32, y: u32, buttons: u8 },
     PhysicalKey { usage: u16, down: bool },
     Text(String),
     Clipboard(ClipboardContent),
+}
+#[repr(u32)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum NativeScrollUnit { Pixels=1, Wheel120=2 }
+impl NativeScrollUnit {
+    fn from_id(id:u32)->Result<Self> {
+        match id {1=>Ok(Self::Pixels),2=>Ok(Self::Wheel120),_=>bail!("invalid scroll unit")}
+    }
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct NativeScroll {
+    pub x:u32, pub y:u32, pub unit:NativeScrollUnit,
+    pub dx:i32, pub dy:i32, pub frame_width:u32, pub frame_height:u32, pub end:bool,
 }
 /// One complete H.264 Annex-B packet; sequence preserves all 64 bits.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -180,8 +196,15 @@ fn make_packet(c:CodecMeta,sequence:u64,width:u32,height:u32,reset:bool,mut byte
     debug_assert_eq!(data.len(),c.data as usize);
     NativeVideoPacketV2{sequence,width,height,reset,codec:c.codec,config:bytes,data,pts:c.pts,time_scale:c.scale,keyframe:c.key}
 }
+/// Distinguish submitting a draw from observing actual presentation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresentationStage { Submitted=2, Presented=3 }
+
 pub(super) struct NativeExports {
     physical: TypedFunc<(u32, u32, u32), i32>,
+    scroll_units:Option<TypedFunc<u32,u32>>,
+    send_scroll:Option<TypedFunc<(u32,u32,u32,u32,i32,i32,u32,u32,u32),i32>>,
+    last_scroll:Option<TypedFunc<(u32,u32),i32>>,
     text: TypedFunc<(u32, u32, u32), i32>,
     set_clipboard: TypedFunc<(u32, u32, u32, u32, u32), i32>,
     publish_clipboard: TypedFunc<(u32, u32, u32, u32, u32), i32>,
@@ -193,6 +216,8 @@ pub(super) struct NativeExports {
     visual_copy_v2: Option<TypedFunc<(u32,u32,u32,u32),i32>>,
     video_copy_v2: Option<TypedFunc<(u32,u32,u32,u32),i32>>,
     visual_copy_v3: Option<TypedFunc<(u32,u32,u32,u32),i32>>,
+    visual_delivery_id: Option<TypedFunc<u32,u32>>,
+    report_presentation: Option<TypedFunc<(u32,u32,u32),i32>>,
     extension_features:Option<TypedFunc<u32,u32>>,
     extension_begin:Option<TypedFunc<(u32,u32,u32,u32,u32),i32>>,
     extension_copy:Option<TypedFunc<(u32,u32,u32,u32,u32,u32),i32>>,
@@ -212,6 +237,9 @@ impl NativeExports {
         }
         Ok(Self {
             physical: f!("gd_send_physical_key"),
+            scroll_units:i.get_typed_func(&mut *s,"gd_native_scroll_units").ok(),
+            send_scroll:i.get_typed_func(&mut *s,"gd_native_send_scroll").ok(),
+            last_scroll:i.get_typed_func(&mut *s,"gd_native_last_scroll").ok(),
             text: f!("gd_type_text"),
             set_clipboard: f!("gd_native_set_clipboard"),
             publish_clipboard: f!("gd_native_publish_clipboard"),
@@ -224,6 +252,8 @@ impl NativeExports {
             visual_copy_v2:i.get_typed_func(&mut *s,"gd_native_visual_copy_v2").ok(),
             video_copy_v2:i.get_typed_func(&mut *s,"gd_native_video_copy_v2").ok(),
             visual_copy_v3:i.get_typed_func(&mut *s,"gd_native_visual_copy_v3").ok(),
+            visual_delivery_id:i.get_typed_func(&mut *s,"gd_native_visual_delivery_id").ok(),
+            report_presentation:i.get_typed_func(&mut *s,"gd_native_report_presentation").ok(),
             extension_features:i.get_typed_func(&mut *s,"gd_native_extension_features").ok(),
             extension_begin:i.get_typed_func(&mut *s,"gd_native_extension_begin").ok(),
             extension_copy:i.get_typed_func(&mut *s,"gd_native_extension_copy").ok(),
@@ -502,7 +532,7 @@ impl Reactor {
             ensure!(n<=tail.len() && region.width>0 && region.height>0 && region.x.checked_add(region.width).is_some_and(|x|x<=width) && region.y.checked_add(region.height).is_some_and(|y|y<=height),"invalid preview tile");
             match (codec,n) {
                 (0,0)=>out.clear.push(region),
-                (1,1..)=>out.tiles.push(NativeRasterTile{region,codec:RasterCodec::Jpeg,data:tail[..n].to_vec()}),
+                (1,1..)|(2,1..)=>out.tiles.push(NativeRasterTile{region,codec:if codec==1{RasterCodec::Jpeg}else{RasterCodec::Png},data:tail[..n].to_vec()}),
                 _=>bail!("invalid preview codec"),
             }
             tail=&tail[n..];
@@ -553,6 +583,21 @@ impl Reactor {
                 NativeVisualUpdateV2::Region{frame:Frame{info:FrameInfo{width,height,stride,sequence},bgra:bytes},region,video}
             }
         }))
+    }
+    /// Token of the last consumed reliable visual; zero for previews or an
+    /// unnegotiated peer. Save it if rendering asynchronously.
+    pub fn last_native_visual_delivery_id(&mut self) -> Result<u32> {
+        let f = self.native_exports()?.visual_delivery_id.clone().context("guest lacks visual feedback ABI")?;
+        Ok(f.call(&mut self.store, self.session)?)
+    }
+
+    /// Report a draw submission or actual presentation to the peer. Neither
+    /// stage is inferred from the transport receiving the frame.
+    pub fn report_native_presentation(&mut self, delivery_id: u32, stage: PresentationStage) -> Result<()> {
+        let f = self.native_exports()?.report_presentation.clone().context("guest lacks visual feedback ABI")?;
+        ensure!(delivery_id!=0,"visual has no delivery token");
+        ensure!(f.call(&mut self.store,(self.session,delivery_id,stage as u32))?==0,"presentation rejected");
+        Ok(())
     }
     pub fn send_physical_key(&mut self, usage: u16, down: bool) -> Result<()> {
         let f = self.native_exports()?.physical.clone();
@@ -663,6 +708,16 @@ impl Reactor {
         }
         Ok(None)
     }
+    pub fn native_scroll_units(&mut self)->Result<u32> {
+        let f=self.native_exports()?.scroll_units.clone().context("scroll ABI unavailable")?;
+        Ok(f.call(&mut self.store,self.session)?)
+    }
+    pub fn send_native_scroll(&mut self,e:NativeScroll)->Result<()> {
+        let f=self.native_exports()?.send_scroll.clone().context("scroll ABI unavailable")?;
+        let r=f.call(&mut self.store,(self.session,e.x,e.y,e.unit as u32,e.dx,e.dy,e.frame_width,e.frame_height,u32::from(e.end)))?;
+        ensure!(r==0,"scroll rejected");
+        Ok(())
+    }
     /// Typed direct input. PNG is fetched before the next input dequeue.
     /// Use this instead of legacy `next_input` for Direct Session servers.
     pub fn next_native_input(&mut self) -> Result<Option<NativeInput>> {
@@ -671,6 +726,13 @@ impl Reactor {
             return Ok(None);
         };
         Ok(Some(match e.kind {
+            8 => {
+                let f=self.native_exports()?.last_scroll.clone().context("scroll ABI unavailable")?;
+                let r=f.call(&mut self.store,(self.session,self.meta))?;
+                ensure!(r==0,"scroll details unavailable");
+                let b=self.read_meta()?;
+                NativeInput::Scroll(NativeScroll{x:e.x,y:e.y,unit:NativeScrollUnit::from_id(u32_at(&b,0))?,dx:u32_at(&b,4) as i32,dy:u32_at(&b,8) as i32,end:b[12]!=0,frame_width:u32_at(&b,16),frame_height:u32_at(&b,20)})
+            },
             1 => NativeInput::Keysym {
                 keysym: e.keysym,
                 down: e.down,

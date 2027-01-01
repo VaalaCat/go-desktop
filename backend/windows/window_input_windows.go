@@ -431,6 +431,8 @@ func (c *winWindowControl) Input(ctx context.Context, e desktop.Event) error {
 	switch e.Kind {
 	case desktop.Pointer:
 		return c.pointer(ctx, t, e)
+	case desktop.Scroll:
+		return c.scroll(ctx, t, e)
 	case desktop.Key:
 		if !t.Input.Keys {
 			return desktop.ErrUnsupportedInput
@@ -533,3 +535,36 @@ var _ desktop.TextSink = (*winWindowControl)(nil)
 var _ desktop.PhysicalKeySink = (*winWindowControl)(nil)
 var _ desktop.InputResetter = (*winWindowControl)(nil)
 var _ frame.SurfaceSource = (*winWindowNativeControl)(nil)
+
+func (c *winWindowControl) ScrollCapabilities() desktop.ScrollUnit { return desktop.ScrollWheel120 }
+func (c *winWindowControl) scroll(ctx context.Context, t desktop.Target, e desktop.Event) error {
+	if err := e.ValidateScroll(); err != nil {
+		return err
+	}
+	if e.ScrollUnit != desktop.ScrollWheel120 || !t.Input.Pointer || t.Bounds.Size() != t.PixelSize || !e.Position.In(image.Rectangle{Max: t.PixelSize}) {
+		return desktop.ErrUnsupportedInput
+	}
+	global := t.Bounds.Min.Add(e.Position)
+	child, _, err := c.at(global)
+	if err != nil {
+		return err
+	}
+	if c.buttons&7 != 0 && c.owns(c.child) {
+		child = c.child
+	}
+	screen, ok := pointPacked(global)
+	if !ok {
+		return desktop.ErrUnsupportedInput
+	}
+	for _, axis := range []struct {
+		msg   uint32
+		delta int32
+	}{{0x20a, -e.ScrollY}, {0x20e, e.ScrollX}} {
+		if axis.delta != 0 {
+			if err := c.post(ctx, child, axis.msg, c.mouseMask(c.buttons)|uintptr(uint16(int16(axis.delta)))<<16, screen); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}

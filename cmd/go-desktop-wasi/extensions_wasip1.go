@@ -15,7 +15,7 @@ import (
 
 //go:wasmexport gd_native_extended_client_create
 func nativeExtendedClientCreate(capacity, max, trusted, flags, mode, codecs, extensions uint32) uint32 {
-	if capacity > queue.MaxCapacity || max > 16*1024*1024 || trusted != 1 || flags > 7 || mode > 3 || codecs > 31 || extensions == 0 || extensions > 31 || len(sessions) >= 8 {
+	if capacity > queue.MaxCapacity || max > 16*1024*1024 || trusted != 1 || flags&^uint32(0xc7) != 0 || mode > 3 || codecs > 31 || extensions == 0 || extensions > 31 || len(sessions) >= 8 {
 		return 0
 	}
 	opt := nativeFlags(flags)

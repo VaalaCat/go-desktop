@@ -207,6 +207,12 @@ func (s *Store) publishPatch(pix []byte, stride int, r image.Rectangle, at time.
 	return s.PublishPatches([]Patch{{Rect: r, Pix: pix, Stride: stride, Owned: owned}}, at)
 }
 func (s *Store) PublishPatches(patches []Patch, at time.Time) error {
+	return s.PublishPatchesWithMotion(patches, at, nil)
+}
+
+// PublishPatchesWithMotion associates bounded native motion nominations
+// atomically with this new source sequence. They are not copy proofs.
+func (s *Store) PublishPatchesWithMotion(patches []Patch, at time.Time, vectors []image.Point) error {
 	s.publishMu.Lock()
 	defer s.publishMu.Unlock()
 	s.mu.Lock()
@@ -245,7 +251,7 @@ func (s *Store) PublishPatches(patches []Patch, at time.Time) error {
 	if s.err != nil {
 		return s.err
 	}
-	s.current = frame.PixelFrame{Buffer: next, Sequence: old.Sequence + 1, Time: at, DamageBase: old.Sequence, Damage: hints, DamageTrail: frame.ExtendDamageTrail(old.DamageTrail, old.Sequence, old.Sequence+1, hints)}
+	s.current = frame.PixelFrame{Buffer: next, Sequence: old.Sequence + 1, Time: at, DamageBase: old.Sequence, Damage: hints, DamageTrail: frame.ExtendDamageTrail(old.DamageTrail, old.Sequence, old.Sequence+1, hints), Motion: frame.NewMotionHints(old.Sequence, vectors)}
 	close(s.changed)
 	s.changed = make(chan struct{})
 	return nil
